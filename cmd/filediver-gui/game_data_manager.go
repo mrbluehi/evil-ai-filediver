@@ -82,9 +82,6 @@ func NewGameData(a *app.App) *GameData {
 // The raw hash remains available in the browser tooltip.
 func (gd *GameData) DisplayFileName(id stingray.FileID) string {
 	name := gd.LookupHash(id.Name)
-	if label, ok := gd.InferredUnitNames[id.Name]; id.Type == stingray.Sum("unit") && ok && label.Terrain {
-		return label.Display
-	}
 	if id.Type != stingray.Sum("unit") || name != id.Name.String() {
 		return name
 	}

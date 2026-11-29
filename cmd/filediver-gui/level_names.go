@@ -116,8 +116,7 @@ func scanLevelLabels(
 
 		resourceName := data.LookupHash(id.Name)
 		if resourceName != id.Name.String() && !strings.HasPrefix(resourceName, "0x") {
-			labels[id] = inferredLevelLabel{Base: resourceName, Name: resourceName}
-			continue
+			continue // levelDisplayName shows the dictionary name unchanged
 		}
 		readDir := currentDir
 		if len(readDir.Files[id]) == 0 && olderDir != nil && len(olderDir.Files[id]) > 0 {

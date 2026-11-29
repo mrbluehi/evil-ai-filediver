@@ -19,7 +19,6 @@ import (
 type inferredUnitName struct {
 	Display string
 	Source  string
-	Terrain bool
 	Vista   bool
 }
 
@@ -504,14 +503,15 @@ func (gd *GameData) inferUnitNames() map[stingray.Hash]inferredUnitName {
 	}
 	// Terrain is identified by its parsed terrain records, regardless of naming votes.
 	for h := range terrainUnits {
+		// A dictionary name always wins over an inferred one.
+		if gd.LookupHash(h) != h.String() {
+			continue
+		}
 		source := "terrain heightmap/quadtree data embedded in unit"
 		if label, ok := result[h]; ok && strings.Contains(label.Source, "placed in levels:") {
 			source = label.Source
 		}
-		if path := gd.LookupHash(h); path != h.String() {
-			source += "; original resource path: " + path
-		}
-		result[h] = inferredUnitName{Display: "terrain ground patch " + h.String(), Source: source, Terrain: true}
+		result[h] = inferredUnitName{Display: "terrain ground patch " + h.String(), Source: source}
 	}
 	return result
 }

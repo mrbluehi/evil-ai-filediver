@@ -90,6 +90,10 @@ var inferredArmorKitNames = map[uint32]string{
 }
 
 func armorGridDisplayName(kit datalib.ArmorSet, fallback string) string {
+	// A resolved game name beats the guesses below; unresolved names are bare hex IDs.
+	if _, err := strconv.ParseUint(fallback, 16, 32); fallback != "" && err != nil {
+		return fallback
+	}
 	if name, ok := inferredArmorKitNames[kit.Id.Value]; ok {
 		return name
 	}

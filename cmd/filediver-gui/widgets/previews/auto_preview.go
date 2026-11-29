@@ -142,26 +142,24 @@ func NewAutoPreview(otoCtx *oto.Context, audioSampleRate int, hashes map[stingra
 		resolveHD1Material:     resolveHD1Material,
 		armorParams:            armorParams,
 	}
-	lookupHash := func(h stingray.Hash) string {
+	pv.lookupHash = func(h stingray.Hash) string {
 		if val, contains := hashes[h]; contains {
 			return val
 		}
 		return h.String()
 	}
 
-	lookupThinHash := func(h stingray.ThinHash) string {
+	pv.lookupThinHash = func(h stingray.ThinHash) string {
 		if val, contains := thinhashes[h]; contains {
 			return val
 		}
 		return h.String()
 	}
-	pv.lookupHash = lookupHash
-	pv.lookupThinHash = lookupThinHash
 	getArmorSet := func(hash stingray.Hash) (set datalib.ArmorSet, ok bool) {
 		set, ok = armorParams.ArmorSets[hash]
 		return
 	}
-	pv.previews.unit, err = NewUnitPreview(getResourceGenerator(true), pv.getOverride, armorParams, lookupHash, lookupThinHash, isHelldivers1)
+	pv.previews.unit, err = NewUnitPreview(getResourceGenerator(true), pv.getOverride, armorParams, pv.lookupHash, pv.lookupThinHash, isHelldivers1)
 	if err != nil {
 		return nil, err
 	}
