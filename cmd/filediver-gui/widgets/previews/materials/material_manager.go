@@ -766,13 +766,13 @@ func (ml *MaterialManager) setupMaterialCommon(textureNames []string, previewMat
 
 func defaultMaterialTexture(slot string) stingray.Hash {
 	switch slot {
-	case "color_map", "ao_map", "roughness_map", "weathering_albedo", "rock_albedo", "albedo_array",
+	case "color_map", "albedo_blend_tex", "ao_map", "roughness_map", "weathering_albedo", "rock_albedo", "albedo_array",
 		"albedo_iridescence", "albedo", "albedo_wear",
 		"clearcoat_roughness_ao_spec", "sclar_field_opacity", "texture_lut":
 		return stingray.Sum("content/art_shared/textures/white_all_channels_dummy")
 	case "mra":
 		return stingray.Sum("content/art_shared/textures/white_all_channels_dummy")
-	case "normal_map", "normal", "detail_normal_1", "texture_map_02":
+	case "normal_map", "normal", "nar_tex", "detail_normal_1", "texture_map_02":
 		return stingray.Sum("content/art_shared/textures/flat_normal")
 	case "Detail_Data", "pattern_data", "surface_data_array":
 		return stingray.Sum("content/art_shared/textures/dummy_all_grey")
@@ -827,6 +827,36 @@ func (ml *MaterialManager) ReloadTextures(material Material, mat *material.Mater
 }
 
 func (ml *MaterialManager) LoadMaterial(id stingray.FileID, name string, shown bool, mat *material.Material, existing Material, objectId stingray.FileID) Material {
+	// Planet ground projectors carry the real color, packed NAR, and height
+	// textures. Route generated terrain through a matching shader instead of
+	// the generic material fallback (which only samples a color map).
+	if name == "terrain" && id.Type == stingray.Sum("material") && isTerrainProjector(mat) {
+		terrain, ok := existing.(*TerrainProjectorMaterial)
+		if !ok {
+			terrain = NewTerrainProjectorMaterial(id, name, shown)
+			if err := terrain.Generate(); err != nil {
+				fmt.Printf("[warning] terrain projector material generation: %v\n", err)
+				if existing != nil {
+					return existing
+				}
+				fallback := NewTerrainMaterial(id, name, shown)
+				if fallbackErr := fallback.Generate(); fallbackErr != nil {
+					fmt.Printf("[warning] terrain fallback material generation: %v\n", fallbackErr)
+				}
+				return fallback
+			}
+			if existing != nil {
+				existing.Delete(ml.textureCache)
+			}
+		} else {
+			terrain.ReleaseTextures(ml.textureCache)
+			terrain.shown = shown
+		}
+		terrain.SetOverride(id)
+		ml.updateTerrainProjectorMaterial(terrain, mat)
+		return terrain
+	}
+
 	// Terrain meshes synthesized from unit.TerrainInfo carry a placeholder
 	// material named "terrain". They have no Stingray .material resource, so
 	// render them with a small lit ground shader instead of the white fallback.

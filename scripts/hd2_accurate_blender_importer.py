@@ -32,6 +32,7 @@ from resources.filediver_drivers import register as register_drivers
 from material_loaders import *
 
 material_loaders: List[FilediverMaterialLoaderInterface] = [
+    CyTrimMaterialLoader(),
     ArmorMaterialLoader(),
     BugMaterialLoader(),
     BuildingMaterialLoader(),

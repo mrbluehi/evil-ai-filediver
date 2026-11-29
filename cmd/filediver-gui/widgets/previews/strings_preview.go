@@ -22,6 +22,8 @@ type StringsPreview struct {
 	languageFriendlyName string
 	strings              map[uint32]string
 	needCJKFont          bool
+	selectedID           *uint32
+	jumpToSelection      bool
 }
 
 func NewStringsPreview() *StringsPreview {
@@ -30,6 +32,9 @@ func NewStringsPreview() *StringsPreview {
 
 func (pv *StringsPreview) Load(data *stingray_strings.Strings, thinhashes map[stingray.ThinHash]string) {
 	pv.queryBuf = ""
+	pv.selectedID = nil
+	pv.jumpToSelection = false
+	pv.needCJKFont = false
 	pv.strings = data.Strings
 	pv.updateShownIDs()
 	if n, ok := thinhashes[data.Language]; ok {
@@ -54,15 +59,27 @@ func (pv *StringsPreview) Load(data *stingray_strings.Strings, thinhashes map[st
 	}
 }
 
+func (pv *StringsPreview) Focus(id uint32) {
+	if _, exists := pv.strings[id]; !exists {
+		return
+	}
+	if pv.queryBuf != "" {
+		pv.queryBuf = ""
+		pv.updateShownIDs()
+	}
+	pv.selectedID = &id
+	pv.jumpToSelection = true
+}
+
 func (pv *StringsPreview) NeedCJKFont() bool {
 	return pv.needCJKFont
 }
 
 func (pv *StringsPreview) updateShownIDs() {
+	queryMatcher := textutils.NewQuery(pv.queryBuf)
 	pv.shownIDs = pv.shownIDs[:0]
 	for _, id := range slices.Sorted(maps.Keys(pv.strings)) {
-		if textutils.QueryMatchesAny(pv.queryBuf,
-			fmt.Sprint(id), pv.strings[id]) {
+		if queryMatcher.MatchesAny(fmt.Sprint(id), pv.strings[id]) {
 			pv.shownIDs = append(pv.shownIDs, id)
 		}
 	}
@@ -83,16 +100,46 @@ func (pv *StringsPreview) Draw() {
 		imgui.TableSetupScrollFreeze(0, 1)
 		imgui.TableHeadersRow()
 
+		table := imgui.InternalCurrentTable()
+		imgui.InternalTableEndRow(table)
+		var selectedTop, selectedBottom float32
+		var selectionDrawn bool
 		for _, key := range pv.shownIDs {
 			value := pv.strings[key]
 			imgui.PushIDInt(int32(key))
-			imgui.TableNextColumn()
+			imgui.TableNextRow()
+			imgui.TableSetColumnIndex(0)
 			imutils.CopyableTextf("%v##key", key)
-			imgui.TableNextColumn()
+			imgui.TableSetColumnIndex(1)
 			imgui.PushTextWrapPos()
 			imutils.CopyableTextf("%v##value", value)
+			imgui.PopTextWrapPos()
 			imgui.PopID()
+			if pv.selectedID != nil && key == *pv.selectedID {
+				imgui.InternalTableEndRow(table)
+				selectedTop, selectedBottom = table.RowPosY1(), table.RowPosY2()
+				selectionDrawn = true
+				if pv.jumpToSelection {
+					// Use the measured row bounds so wrapping and multiline
+					// strings above the match are included in the scroll offset.
+					centerY := (selectedTop+selectedBottom)*0.5 - imgui.WindowPos().Y
+					imgui.SetScrollFromPosYFloatV(centerY, 0.5)
+					pv.jumpToSelection = false
+				}
+			}
 		}
+		drawList := imgui.WindowDrawList()
+		clip := table.BgClipRect()
 		imgui.EndTable()
+		if selectionDrawn {
+			// The table merges its drawing channels in EndTable. Draw the
+			// highlight above the ordinary row dividers, below the frozen header.
+			drawList.PushClipRectV(clip.Min, clip.Max, false)
+			yellow := imgui.ColorConvertFloat4ToU32(imgui.NewVec4(1, 0.82, 0.12, 1))
+			for _, y := range []float32{selectedTop, selectedBottom} {
+				drawList.AddLineArgs(imgui.NewVec2(clip.Min.X, y), imgui.NewVec2(clip.Max.X, y), yellow, imutils.S(2))
+			}
+			drawList.PopClipRect()
+		}
 	}
 }

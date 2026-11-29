@@ -28,6 +28,7 @@ import (
 
 	"github.com/xypwn/filediver/app"
 	"github.com/xypwn/filediver/app/appconfig"
+	"github.com/xypwn/filediver/app/scriptsdist"
 	"github.com/xypwn/filediver/exec"
 	"github.com/xypwn/filediver/extractor/blend_helper"
 	"github.com/xypwn/filediver/extractor/single_glb_helper"
@@ -207,21 +208,30 @@ Options:`)
 		}
 		prt.Warnf("FFmpeg not installed or found locally. Please install FFmpeg, or place ffmpeg.exe in the current folder to convert videos to MP4 and audio to a variety of formats. Without FFmpeg, videos will be saved as BIK and audio will be saved was WAV.")
 	}
-	blenderImporterCommand := []string{"scripts_dist/hd2_accurate_blender_importer/hd2_accurate_blender_importer"}
+	var blenderImporterCommand []string
+	var scriptsDistRejectedReason string
 	if value := os.Getenv("FILEDIVER_BLENDER_IMPORTER_COMMAND"); value != "" {
 		if args, err := shellwords.Parse(value); err == nil && len(args) >= 1 {
 			prt.Infof("Using blender importer command: %v", args)
 			blenderImporterCommand = args
 		}
+	} else if _, exePath, rejectedReason, ok := scriptsdist.FindValidatedScriptsDist(); ok {
+		blenderImporterCommand = []string{exePath}
+	} else {
+		scriptsDistRejectedReason = rejectedReason
 	}
-	if ok := runner.AddWithName("hd2_accurate_blender_importer", blenderImporterCommand[0], blenderImporterCommand[1:]...); !ok {
+	if len(blenderImporterCommand) == 0 || !runner.AddWithName("hd2_accurate_blender_importer", blenderImporterCommand[0], blenderImporterCommand[1:]...) {
 		if cfg.Model.Format == "blend" {
 			cfg.Model.Format = "glb"
 		}
 		if cfg.Material.Format == "blend" {
 			cfg.Material.Format = "glb"
 		}
-		prt.Warnf("Blender importer not found. Exporting directly to .blend is not available. Please download the scripts_dist archive and place its contents into the same folder as filediver (see https://github.com/xypwn/filediver?tab=readme-ov-file#helper-scripts-scripts_dist). Without blender importer, models will be saved as GLB.")
+		if scriptsDistRejectedReason != "" {
+			prt.Warnf("Blender importer rejected (%v). Only modified scripts_dist from https://github.com/mrbluehi/evil-ai-filediver/releases is accepted. Without blender importer, models will be saved as GLB.", scriptsDistRejectedReason)
+		} else {
+			prt.Warnf("Blender importer not found. Exporting directly to .blend is not available. Please download the modified scripts_dist archive from https://github.com/mrbluehi/evil-ai-filediver/releases and place its contents into the same folder as filediver. Without blender importer, models will be saved as GLB.")
+		}
 	}
 
 	var inclOnlyTypes []string
@@ -729,7 +739,7 @@ Options:`)
 			}
 			prt.Statusf("File %v/%v: %v", i+1, len(files), truncName)
 			document := documents[typ]
-			if _, err := a.ExtractFile(ctx, id, *optOutDir, cfg, runner, document, inclArchiveIDs, prt, statusf); err == nil {
+			if _, err := a.ExtractFile(ctx, id, *optOutDir, cfg, runner, document, inclArchiveIDs, prt, statusf, nil); err == nil {
 				numExtrFiles++
 			} else {
 				if canceled, _ := handleErr(err); canceled {

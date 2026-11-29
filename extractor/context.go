@@ -60,6 +60,9 @@ type Context struct {
 	materialOverrides map[stingray.ThinHash]stingray.Hash
 	assetOverrides    map[stingray.FileID]stingray.FileID
 	colorGrading      stingray.Hash
+	skeletonNamespace uint32
+	visibleModels     *VisibleModelSelection
+	visibleModelRoute string
 }
 
 // NewContext creates a new [Context].
@@ -151,12 +154,108 @@ func copyContext(c *Context) *Context {
 		materialOverrides: c.materialOverrides,
 		assetOverrides:    c.assetOverrides,
 		colorGrading:      c.colorGrading,
+		skeletonNamespace: c.skeletonNamespace,
+		visibleModels:     c.visibleModels,
+		visibleModelRoute: c.visibleModelRoute,
 
 		fileID:     c.fileID,
 		rootFileID: c.rootFileID,
 
 		files: c.files,
 	}
+}
+
+// WithVisibleModelSelection applies the unit-preview visibility snapshot to
+// exports of its root unit. Other files in a batch export remain unaffected.
+func (c *Context) WithVisibleModelSelection(selection *VisibleModelSelection) *Context {
+	newCtx := copyContext(c)
+	newCtx.visibleModels = selection
+	newCtx.visibleModelRoute = ""
+	if selection != nil {
+		newCtx.visibleModelRoute = selection.Root.Name.String()
+	}
+	return newCtx
+}
+
+// WithVisibleModelRoute identifies a mounted-unit instance inside the preview
+// snapshot. The route is stable across the preview and export traversals.
+func (c *Context) WithVisibleModelRoute(route string) *Context {
+	newCtx := copyContext(c)
+	newCtx.visibleModelRoute = route
+	return newCtx
+}
+
+// HasVisibleModelSelection reports whether this export root should be
+// constrained by the preview visibility snapshot.
+func (c *Context) HasVisibleModelSelection() bool {
+	return c.config.Model.ExportOnlyVisible && c.visibleModels != nil && c.visibleModels.Root == c.rootFileID
+}
+
+// VisibleModelInstance returns the preview visibility state for this unit
+// instance when preview-only export is active.
+func (c *Context) VisibleModelInstance() (VisibleModelInstance, bool) {
+	if !c.HasVisibleModelSelection() {
+		return VisibleModelInstance{}, false
+	}
+	instance, ok := c.visibleModels.Instances[c.visibleModelRoute]
+	if !ok || instance.Unit != c.fileID {
+		return VisibleModelInstance{}, false
+	}
+	return instance, true
+}
+
+// VisibleModelInstanceForRoute returns the snapshot entry for a mounted route.
+func (c *Context) VisibleModelInstanceForRoute(route string, unit stingray.FileID) (VisibleModelInstance, bool) {
+	if !c.HasVisibleModelSelection() {
+		return VisibleModelInstance{}, false
+	}
+	instance, ok := c.visibleModels.Instances[route]
+	if !ok || instance.Unit != unit {
+		return VisibleModelInstance{}, false
+	}
+	return instance, true
+}
+
+// VisibleModelMesh reports whether a source mesh is enabled in the matching
+// preview instance. Without an active matching snapshot, normal export rules
+// apply unchanged.
+func (c *Context) VisibleModelMesh(mesh stingray.ThinHash) bool {
+	if !c.HasVisibleModelSelection() {
+		return true
+	}
+	instance, ok := c.VisibleModelInstance()
+	if !ok || !instance.Visible {
+		return false
+	}
+	visible, ok := instance.Meshes[mesh]
+	return ok && visible
+}
+
+// VisibleModelNamedMesh is the visibility counterpart for generated geometry
+// that has no source mesh hash, such as a unit's terrain patch.
+func (c *Context) VisibleModelNamedMesh(name string) bool {
+	if !c.HasVisibleModelSelection() {
+		return true
+	}
+	instance, ok := c.VisibleModelInstance()
+	if !ok || !instance.Visible {
+		return false
+	}
+	visible, ok := instance.NamedMeshes[name]
+	return ok && visible
+}
+
+// WithSkeletonNamespace gives skeleton nodes an export-local identity so
+// mounted units can keep their own rig instead of sharing nodes with the host.
+func (c *Context) WithSkeletonNamespace(namespace uint32) *Context {
+	newCtx := copyContext(c)
+	newCtx.skeletonNamespace = namespace
+	return newCtx
+}
+
+// SkeletonNamespace returns the optional export-local skeleton identity.
+func (c *Context) SkeletonNamespace() uint32 {
+	return c.skeletonNamespace
 }
 
 // Returns a copy of the context with the fileID changed

@@ -18,9 +18,12 @@ import (
 	datalib "github.com/xypwn/filediver/datalibrary"
 	"github.com/xypwn/filediver/dds"
 	"github.com/xypwn/filediver/exec"
+	"github.com/xypwn/filediver/extractor"
 	"github.com/xypwn/filediver/stingray"
 	"github.com/xypwn/filediver/stingray/animation"
+	"github.com/xypwn/filediver/stingray/bones"
 	"github.com/xypwn/filediver/stingray/entity"
+	stingray_package "github.com/xypwn/filediver/stingray/package"
 	"github.com/xypwn/filediver/stingray/shading_environment"
 	stingray_strings "github.com/xypwn/filediver/stingray/strings"
 	"github.com/xypwn/filediver/stingray/ttf"
@@ -44,6 +47,7 @@ const (
 	AutoPreviewMaterial
 	AutoPreviewXAML
 	AutoPreviewFont
+	AutoPreviewPackage
 )
 
 type AutoPreview struct {
@@ -55,6 +59,7 @@ type AutoPreview struct {
 		video    *BinkPreview
 		texture  *ImagePreview
 		strings  *StringsPreview
+		_package *PackagePreview
 		material *MaterialPreview
 		xaml     *XamlPreview
 		font     *FontPreview
@@ -64,22 +69,24 @@ type AutoPreview struct {
 	entityInfo          *entity.Entity
 	colorGradingID      stingray.FileID
 	levelGallery        *UnitGallery
+	prefabGallery       *UnitGallery
 	animationData       *animation.Animation
 	animationResources  []stingray.FileID
 	pendingAnimation    *linkedAnimationPreviewRequest
 
-	hashes               map[stingray.Hash]string
-	thinhashes           map[stingray.ThinHash]string
-	isHelldivers1        bool
-	getResourceGenerator GetResourceGeneratorFunc
-	getOverride          func(stingray.FileID) stingray.FileID
-	resolveHD1Material   ResolveHD1MaterialFunc
-	armorParams          ExtractorArmorParameters
-	lookupHash           func(stingray.Hash) string
-	lookupThinHash       func(stingray.ThinHash) string
-	loadMs               uint32
-	drawTime             float64
-	debug                bool
+	hashes                 map[stingray.Hash]string
+	thinhashes             map[stingray.ThinHash]string
+	isHelldivers1          bool
+	getResourceGenerator   GetResourceGeneratorFunc
+	getOverride            func(stingray.FileID) stingray.FileID
+	resolveTerrainMaterial func() (stingray.FileID, bool)
+	resolveHD1Material     ResolveHD1MaterialFunc
+	armorParams            ExtractorArmorParameters
+	lookupHash             func(stingray.Hash) string
+	lookupThinHash         func(stingray.ThinHash) string
+	loadMs                 uint32
+	drawTime               float64
+	debug                  bool
 
 	err error
 }
@@ -110,9 +117,12 @@ func (pv *AutoPreview) SetAnimationResources(ids []stingray.FileID) {
 }
 
 type ExtractorPlanetParameters struct {
-	Name                 *string
-	UseCity              *bool
-	UpdateAssetOverrides func(string, bool)
+	Name                   *string
+	UseCity                *bool
+	Region                 *string
+	SubRegion              *string
+	UpdateAssetOverrides   func(string, bool)
+	ResolveTerrainMaterial func() (stingray.FileID, bool)
 }
 
 type ExtractorArmorParameters struct {
@@ -123,13 +133,14 @@ type ExtractorArmorParameters struct {
 func NewAutoPreview(otoCtx *oto.Context, audioSampleRate int, hashes map[stingray.Hash]string, thinhashes map[stingray.ThinHash]string, isHelldivers1 bool, getResourceGenerator GetResourceGeneratorFunc, getOverride func(stingray.FileID) stingray.FileID, runner *exec.Runner, planetParams ExtractorPlanetParameters, armorParams ExtractorArmorParameters, resolveHD1Material ResolveHD1MaterialFunc) (*AutoPreview, error) {
 	var err error
 	pv := &AutoPreview{
-		hashes:               hashes,
-		thinhashes:           thinhashes,
-		isHelldivers1:        isHelldivers1,
-		getResourceGenerator: getResourceGenerator,
-		getOverride:          getOverride,
-		resolveHD1Material:   resolveHD1Material,
-		armorParams:          armorParams,
+		hashes:                 hashes,
+		thinhashes:             thinhashes,
+		isHelldivers1:          isHelldivers1,
+		getResourceGenerator:   getResourceGenerator,
+		getOverride:            getOverride,
+		resolveTerrainMaterial: planetParams.ResolveTerrainMaterial,
+		resolveHD1Material:     resolveHD1Material,
+		armorParams:            armorParams,
 	}
 	lookupHash := func(h stingray.Hash) string {
 		if val, contains := hashes[h]; contains {
@@ -146,16 +157,22 @@ func NewAutoPreview(otoCtx *oto.Context, audioSampleRate int, hashes map[stingra
 	}
 	pv.lookupHash = lookupHash
 	pv.lookupThinHash = lookupThinHash
+	getArmorSet := func(hash stingray.Hash) (set datalib.ArmorSet, ok bool) {
+		set, ok = armorParams.ArmorSets[hash]
+		return
+	}
 	pv.previews.unit, err = NewUnitPreview(getResourceGenerator(true), pv.getOverride, armorParams, lookupHash, lookupThinHash, isHelldivers1)
 	if err != nil {
 		return nil, err
 	}
 	pv.previews.unit.resolveHD1Material = resolveHD1Material
+	pv.previews.unit.resolveTerrainMaterial = planetParams.ResolveTerrainMaterial
 	pv.previews.audio = NewWwisePreview(otoCtx, audioSampleRate)
 	pv.previews.video = NewBinkPreview(runner)
 	pv.previews.texture = NewImagePreview()
 	pv.previews.texture.Flags = LinearFilteringButton | IgnoreAlphaButton
 	pv.previews.strings = NewStringsPreview()
+	pv.previews._package = NewPackagePreview(pv.lookupHash, getArmorSet)
 	pv.previews.material = NewMaterialPreview()
 	pv.previews.xaml = NewXamlPreview()
 	pv.previews.font = NewFontPreview()
@@ -186,6 +203,28 @@ func (pv *AutoPreview) ActiveType() AutoPreviewType {
 	return pv.activeType
 }
 
+// MountedModelsEnabled reports whether the current unit preview includes
+// entity-mounted models. The export window uses this to carry that selection
+// through to model export.
+func (pv *AutoPreview) MountedModelsEnabled() bool {
+	return pv != nil && pv.activeID.Type == stingray.Sum("unit") && pv.previews.unit != nil && pv.previews.unit.mountedAttachmentsEnabled
+}
+
+// VisibleModelSelection snapshots the visible meshes for the unit currently
+// displayed by the preview window.
+func (pv *AutoPreview) VisibleModelSelection() *extractor.VisibleModelSelection {
+	if pv == nil {
+		return nil
+	}
+	if pv.activeType == AutoPreviewUnit && pv.previews.unit != nil {
+		return pv.previews.unit.VisibleModelSelection()
+	}
+	if pv.activeType == AutoPreviewAnimation && pv.animationUnit != nil {
+		return pv.animationUnit.VisibleModelSelection()
+	}
+	return nil
+}
+
 func (pv *AutoPreview) NeedCJKFont() bool {
 	return pv.previews.strings.NeedCJKFont()
 }
@@ -207,12 +246,25 @@ func (pv *AutoPreview) NewLevelGallery() (*UnitGallery, error) {
 	return gallery, nil
 }
 
+func (pv *AutoPreview) NewPrefabGallery() (*UnitGallery, error) {
+	gallery, err := pv.newSceneGallery()
+	if err != nil {
+		return nil, err
+	}
+	gallery.itemType = stingray.Sum("prefab")
+	gallery.collectionName = "prefabs"
+	gallery.SetEntityInfo(pv.entityInfo)
+	pv.prefabGallery = gallery
+	return gallery, nil
+}
+
 func (pv *AutoPreview) newSceneGallery() (*UnitGallery, error) {
 	renderer, err := NewUnitPreview(pv.getResourceGenerator(true), pv.getOverride, pv.armorParams, pv.lookupHash, pv.lookupThinHash, pv.isHelldivers1)
 	if err != nil {
 		return nil, err
 	}
 	renderer.resolveHD1Material = pv.resolveHD1Material
+	renderer.resolveTerrainMaterial = pv.resolveTerrainMaterial
 	return NewUnitGallery(renderer, pv.getResourceGenerator(true), pv.thinhashes), nil
 }
 
@@ -258,6 +310,12 @@ func (pv *AutoPreview) SetSceneOverlayVisible(kind SceneOverlayKind, visible boo
 	}
 	if pv.animationUnit != nil {
 		pv.animationUnit.SetSceneOverlayVisible(kind, visible)
+	}
+}
+
+func (pv *AutoPreview) FocusString(fileID stingray.FileID, id uint32) {
+	if pv.activeID == fileID && pv.activeType == AutoPreviewStrings && pv.err == nil {
+		pv.previews.strings.Focus(id)
 	}
 }
 
@@ -314,6 +372,9 @@ func (pv *AutoPreview) LoadFile(ctx context.Context, fileID stingray.FileID, max
 	if gradingChanged && pv.levelGallery != nil {
 		pv.levelGallery.SetEntityInfo(entityInfo)
 	}
+	if gradingChanged && pv.prefabGallery != nil {
+		pv.prefabGallery.SetEntityInfo(entityInfo)
+	}
 	loadStart := time.Now()
 	switch fileID.Type {
 	case stingray.Sum("unit"):
@@ -323,6 +384,7 @@ func (pv *AutoPreview) LoadFile(ctx context.Context, fileID stingray.FileID, max
 			return
 		}
 		pv.previews.unit.Clear()
+		pv.previews.unit.SetAnimationEnabled(false)
 		pv.previews.unit.SetEntityInfo(entityInfo)
 		if err := pv.previews.unit.LoadUnit(
 			fileID.Name,
@@ -333,6 +395,42 @@ func (pv *AutoPreview) LoadFile(ctx context.Context, fileID stingray.FileID, max
 			pv.err = fmt.Errorf("loading unit: %w", err)
 			return
 		}
+	case stingray.Sum("bones"):
+		if err := loadFiles(stingray.DataMain); err != nil {
+			pv.err = err
+			return
+		}
+		boneInfo, err := bones.LoadBones(bytes.NewReader(data[stingray.DataMain]))
+		if err != nil {
+			pv.err = fmt.Errorf("loading bones: %w", err)
+			return
+		}
+		unitID := stingray.NewFileID(fileID.Name, stingray.Sum("unit"))
+		unitMain, exists, err := pv.getResourceGenerator(true)(unitID, stingray.DataMain)
+		if err != nil {
+			pv.err = fmt.Errorf("reading unit for bones preview: %w", err)
+			return
+		}
+		if !exists {
+			pv.activeType = AutoPreviewEmpty
+			pv.err = fmt.Errorf(".bones resource contains %d bones, but no matching .unit was found for 3D preview", len(boneInfo.Hashes))
+			return
+		}
+		unitGPU, _, err := pv.getResourceGenerator(true)(unitID, stingray.DataGPU)
+		if err != nil {
+			pv.err = fmt.Errorf("reading unit GPU data for bones preview: %w", err)
+			return
+		}
+		pv.activeType = AutoPreviewUnit
+		pv.previews.unit.Clear()
+		pv.previews.unit.SetEntityInfo(entityInfo)
+		pv.previews.unit.SetAnimationEnabled(true)
+		pv.previews.unit.SetShowSkeleton(true)
+		if err := pv.previews.unit.LoadUnit(fileID.Name, unitMain, unitGPU, entityInfo); err != nil {
+			pv.err = fmt.Errorf("loading unit for bones preview: %w", err)
+			return
+		}
+		pv.previews.unit.SetRootBonesInfo(boneInfo)
 	case stingray.Sum("animation"):
 		pv.activeType = AutoPreviewAnimation
 		if err := loadFiles(stingray.DataMain); err != nil {
@@ -503,10 +601,24 @@ func (pv *AutoPreview) LoadFile(ctx context.Context, fileID stingray.FileID, max
 			bytes.NewReader(data[stingray.DataMain]),
 		)
 		if err != nil {
-			pv.err = fmt.Errorf("loading DDS image: %w", err)
+			pv.err = fmt.Errorf("loading strings file: %w", err)
 			return
 		}
 		pv.previews.strings.Load(data, pv.thinhashes)
+	case stingray.Sum("package"):
+		pv.activeType = AutoPreviewPackage
+		if err := loadFiles(stingray.DataMain); err != nil {
+			pv.err = err
+			return
+		}
+		data, err := stingray_package.LoadPackage(
+			bytes.NewReader(data[stingray.DataMain]),
+		)
+		if err != nil {
+			pv.err = fmt.Errorf("loading package file: %w", err)
+			return
+		}
+		pv.previews._package.Load(data, fileID)
 	case stingray.Sum("material"):
 		pv.activeType = AutoPreviewMaterial
 		if err := loadFiles(stingray.DataMain); err != nil {
@@ -579,11 +691,35 @@ func (pv *AutoPreview) UpdateAssetOverrides(entityInfo *entity.Entity) {
 	pv.entityInfo = entityInfo
 	if pv.levelGallery != nil {
 		pv.levelGallery.SetEntityInfo(entityInfo)
+		pv.levelGallery.RefreshTerrainMaterials()
+	}
+	if pv.prefabGallery != nil {
+		pv.prefabGallery.RefreshTerrainMaterials()
 	}
 	if pv.activeType != AutoPreviewUnit {
 		return
 	}
 	pv.previews.unit.UpdateAssetOverrides(entityInfo)
+}
+
+// RefreshTerrainMaterials rebinds any loaded ground meshes after the selected
+// planet, region, or subregion changes, even when entity overrides are stable.
+func (pv *AutoPreview) RefreshTerrainMaterials() {
+	if pv == nil {
+		return
+	}
+	if pv.previews.unit != nil {
+		pv.previews.unit.RefreshTerrainMaterialBindings()
+	}
+	if pv.animationUnit != nil {
+		pv.animationUnit.RefreshTerrainMaterialBindings()
+	}
+	if pv.levelGallery != nil {
+		pv.levelGallery.RefreshTerrainMaterials()
+	}
+	if pv.prefabGallery != nil {
+		pv.prefabGallery.RefreshTerrainMaterials()
+	}
 }
 
 func (pv *AutoPreview) MaterialSettingsEmpty() bool {
@@ -628,6 +764,8 @@ func (pv *AutoPreview) Draw(name string) bool {
 		pv.previews.texture.Draw(name)
 	case AutoPreviewStrings:
 		pv.previews.strings.Draw()
+	case AutoPreviewPackage:
+		pv.previews._package.Draw(name)
 	case AutoPreviewMaterial:
 		pv.previews.material.Draw(name)
 	case AutoPreviewXAML:
@@ -684,6 +822,7 @@ func (pv *AutoPreview) DrawAnimation(name string) bool {
 			return true
 		}
 		renderer.resolveHD1Material = pv.resolveHD1Material
+		renderer.resolveTerrainMaterial = pv.resolveTerrainMaterial
 		renderer.SetAnimationEnabled(true)
 		renderer.SetAnimationResources(pv.animationResources)
 		renderer.SetEntityInfo(pv.entityInfo)
@@ -739,10 +878,11 @@ func (pv *AutoPreview) DrawAnimation(name string) bool {
 			pv.animationUnitSource = pv.activeID
 		}
 		pv.animationUnit.DrawAnimated(name)
-	case stingray.Sum("unit"):
+	case stingray.Sum("unit"), stingray.Sum("bones"):
 		pv.animationUnit.armorAnimationMode = false
+		unitID := stingray.NewFileID(pv.activeID.Name, stingray.Sum("unit"))
 		if pv.animationUnitSource != pv.activeID {
-			mainData, exists, err := pv.getResourceGenerator(true)(pv.activeID, stingray.DataMain)
+			mainData, exists, err := pv.getResourceGenerator(true)(unitID, stingray.DataMain)
 			if err != nil || !exists {
 				if err == nil {
 					err = fmt.Errorf("unit resource is missing")
@@ -750,20 +890,23 @@ func (pv *AutoPreview) DrawAnimation(name string) bool {
 				imutils.TextError(fmt.Errorf("loading unit animation preview: %w", err))
 				return true
 			}
-			gpuData, _, err := pv.getResourceGenerator(true)(pv.activeID, stingray.DataGPU)
+			gpuData, _, err := pv.getResourceGenerator(true)(unitID, stingray.DataGPU)
 			if err != nil {
 				imutils.TextError(fmt.Errorf("loading unit animation mesh: %w", err))
 				return true
 			}
 			pv.animationUnit.Clear()
 			pv.animationUnit.SetEntityInfo(pv.entityInfo)
-			if err := pv.animationUnit.LoadUnit(pv.activeID.Name, mainData, gpuData); err != nil {
+			if pv.activeID.Type == stingray.Sum("bones") {
+				pv.animationUnit.SetShowSkeleton(true)
+			}
+			if err := pv.animationUnit.LoadUnit(unitID.Name, mainData, gpuData); err != nil {
 				imutils.TextError(fmt.Errorf("loading unit animation preview: %w", err))
 				return true
 			}
 			pv.animationUnitSource = pv.activeID
 		}
-		if request := pv.pendingAnimation; request != nil && request.unitID == pv.activeID {
+		if request := pv.pendingAnimation; request != nil && (request.unitID == pv.activeID || request.unitID == unitID) {
 			if err := pv.animationUnit.SelectLinkedAnimation(request.animationID, request.stateName, request.preferBlend); err != nil {
 				pv.animationUnit.animationPlayer.loadError = err
 			}

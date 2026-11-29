@@ -1,6 +1,7 @@
 package geometry
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -114,13 +115,15 @@ func calcTangent(normal mgl32.Vec4) mgl32.Vec4 {
 }
 
 func ConvertVertices(gpuR io.ReadSeeker, layout unit.MeshLayout) ([]byte, [][]AccessorInfo, error) {
+	layout = layout.WithNormalizedFormats()
 	data := make([]byte, 0)
 	dataLen := len(data)
 	accessorStructure := make([][]AccessorInfo, 0, layout.NumItems)
-	if _, err := gpuR.Seek(int64(layout.VertexOffset), io.SeekStart); err != nil {
-		return nil, nil, err
-	}
 	for vertex := 0; vertex < int(layout.NumVertices); vertex += 1 {
+		offset := int64(layout.VertexOffset) + int64(vertex)*int64(layout.VertexStride)
+		if _, err := gpuR.Seek(offset, io.SeekStart); err != nil {
+			return nil, nil, err
+		}
 		for idx := 0; idx < int(layout.NumItems); idx += 1 {
 			item := layout.Items[idx]
 			if item.Type == unit.ItemIgnore {
@@ -135,57 +138,46 @@ func ConvertVertices(gpuR io.ReadSeeker, layout unit.MeshLayout) ([]byte, [][]Ac
 				continue
 			}
 			switch item.Format {
-			case unit.FormatVec4R10G10B10A2_TYPELESS:
-				var tmp uint32
-				var val [4]float32
-				var err error
-				if err = binary.Read(gpuR, binary.LittleEndian, &tmp); err != nil {
-					return nil, nil, fmt.Errorf("reading gpu data: %v", err)
+			case unit.FormatVec4R10G10B10A2_TYPELESS, unit.FormatVec4R10G10B10A2_UNORM, unit.FormatVec4R10G10B10A2_UINT:
+				var packed uint32
+				if err := binary.Read(gpuR, binary.LittleEndian, &packed); err != nil {
+					return nil, nil, fmt.Errorf("reading packed GPU data: %w", err)
 				}
-				val[0] = float32(tmp&0x3ff) / 1023.0
-				val[1] = float32((tmp>>10)&0x3ff) / 1023.0
-				val[2] = float32((tmp>>20)&0x3ff) / 1023.0
-				val[3] = 0.0 // float32((tmp>>30)&0x3) / 3.0 // This causes issues with incorrect bone weights
-				data, err = binary.Append(data, binary.LittleEndian, val)
+				var values any
+				var infos []AccessorInfo
+				switch {
+				case item.Type == unit.ItemNormal || item.Type == unit.ItemTangent:
+					normal, tangent, _ := unit.DecodePackedNormal(packed)
+					if item.Type == unit.ItemNormal {
+						values = struct {
+							Normal  mgl32.Vec3
+							Tangent mgl32.Vec4
+						}{normal, tangent}
+						infos = []AccessorInfo{
+							{AccessorType: gltf.AccessorVec3, ComponentType: gltf.ComponentFloat, Size: 12},
+							{AccessorType: gltf.AccessorVec4, ComponentType: gltf.ComponentFloat, Size: 16},
+						}
+					} else {
+						values = tangent
+						infos = []AccessorInfo{{AccessorType: gltf.AccessorVec4, ComponentType: gltf.ComponentFloat, Size: 16}}
+					}
+				case item.Type == unit.ItemUVCoords:
+					values = [2]float32{float32(packed&0x3ff) / 1023, float32((packed>>10)&0x3ff) / 1023}
+					infos = []AccessorInfo{{AccessorType: gltf.AccessorVec2, ComponentType: gltf.ComponentFloat, Size: 8}}
+				case item.Type == unit.ItemBoneWeight:
+					// Match the preview decoder: the upper two bits are not a fourth weight.
+					values = [4]float32{float32(packed&0x3ff) / 1023, float32((packed>>10)&0x3ff) / 1023, float32((packed>>20)&0x3ff) / 1023, 0}
+					infos = []AccessorInfo{{AccessorType: gltf.AccessorVec4, ComponentType: gltf.ComponentFloat, Size: 16}}
+				default:
+					return nil, nil, fmt.Errorf("unsupported packed format %v for type %v", item.Format, item.Type)
+				}
+				var err error
+				data, err = binary.Append(data, binary.LittleEndian, values)
 				if err != nil {
-					return nil, nil, fmt.Errorf("adding packed vec4 typeless to data: %v", err)
+					return nil, nil, fmt.Errorf("adding packed vertex attribute: %w", err)
 				}
 				if vertex == 0 {
-					accessorStructure = append(accessorStructure, []AccessorInfo{{
-						AccessorType:  gltf.AccessorVec4,
-						ComponentType: gltf.ComponentFloat,
-						Size:          16,
-					}})
-				}
-			case unit.FormatVec4R10G10B10A2_UNORM:
-				var tmp uint32
-				var err error
-				if err = binary.Read(gpuR, binary.LittleEndian, &tmp); err != nil {
-					return nil, nil, fmt.Errorf("reading gpu data: %v", err)
-				}
-				normal, tangent, _ := unit.DecodePackedNormal(tmp)
-				data, err = binary.Append(data, binary.LittleEndian, struct {
-					N mgl32.Vec3
-					T mgl32.Vec4
-				}{
-					N: normal,
-					T: tangent,
-				})
-				if err != nil {
-					return nil, nil, fmt.Errorf("adding packed vec4 unorm to data: %v", err)
-				}
-				if vertex == 0 {
-					accessorStructure = append(accessorStructure, []AccessorInfo{{
-						// Normal
-						AccessorType:  gltf.AccessorVec3,
-						ComponentType: gltf.ComponentFloat,
-						Size:          12,
-					}, {
-						// Tangent (XYZ) + bitangent direction (W)
-						AccessorType:  gltf.AccessorVec4,
-						ComponentType: gltf.ComponentFloat,
-						Size:          16,
-					}})
+					accessorStructure = append(accessorStructure, infos)
 				}
 			case unit.FormatF16:
 				fallthrough
@@ -481,7 +473,7 @@ func CreateAttributes(doc *gltf.Document, layout unit.MeshLayout, accessorInfo [
 			attributes[gltf.NORMAL] = accessors[0]
 		case unit.ItemNormal:
 			attributes[gltf.NORMAL] = accessors[0]
-			if layout.Items[itemIdx].Format != unit.FormatS8 {
+			if len(accessors) > 1 {
 				attributes[gltf.TANGENT] = accessors[1]
 			}
 		case unit.ItemTangent:
@@ -836,6 +828,42 @@ func setExtras(doc *gltf.Document, geometryGroup stingray.Hash, extras map[strin
 	baseExtras[geometryGroup.String()+".geometry_group cache"] = extras
 }
 
+func buildUnresolvedLODRank(unitInfo *unit.Info, meshCount int) map[int]int {
+	ranks := make(map[int]int)
+	if unitInfo == nil || unitInfo.GeometryGroup.Value != 0 || len(unitInfo.LODGroups) == 0 || len(unitInfo.MeshInfos) != meshCount {
+		return ranks
+	}
+	for _, group := range unitInfo.LODGroups {
+		entries := make([]unit.LODEntry, 0, len(group.Entries))
+		for _, entry := range group.Entries {
+			for _, idx := range entry.Indices {
+				if int(idx) < meshCount {
+					entries = append(entries, entry)
+					break
+				}
+			}
+		}
+		slices.SortStableFunc(entries, func(a, b unit.LODEntry) int {
+			if c := cmp.Compare(b.Detail.Max, a.Detail.Max); c != 0 {
+				return c
+			}
+			return cmp.Compare(b.Detail.Min, a.Detail.Min)
+		})
+		for rank, entry := range entries {
+			for _, idx := range entry.Indices {
+				meshIdx := int(idx)
+				if meshIdx >= meshCount {
+					continue
+				}
+				if prev, ok := ranks[meshIdx]; !ok || rank < prev {
+					ranks[meshIdx] = rank
+				}
+			}
+		}
+	}
+	return ranks
+}
+
 func LoadGLTF(ctx *extractor.Context, gpuR io.ReadSeeker, doc *gltf.Document, meshInfos []MeshInfo, bones []stingray.ThinHash, meshLayouts []unit.MeshLayout, unitInfo *unit.Info, meshNodes *[]uint32, materialIndices []MaterialVariantMap, parent uint32, skin *uint32) error {
 	cfg := ctx.Config()
 
@@ -959,7 +987,12 @@ func LoadGLTF(ctx *extractor.Context, gpuR io.ReadSeeker, doc *gltf.Document, me
 		slices.Sort(gameMeshes[key])
 	}
 
+	unresolvedLODRank := buildUnresolvedLODRank(unitInfo, len(meshInfos))
+
 	for i, header := range meshInfos {
+		if i < len(bones) && !ctx.VisibleModelMesh(bones[i]) {
+			continue
+		}
 		if header.MeshLayoutIndex >= uint32(len(meshLayouts)) {
 			return fmt.Errorf("MeshLayoutIndex out of bounds")
 		}
@@ -978,10 +1011,17 @@ func LoadGLTF(ctx *extractor.Context, gpuR io.ReadSeeker, doc *gltf.Document, me
 		for i := range 8 {
 			meshName = strings.TrimSuffix(meshName, fmt.Sprintf("_LOD%v", i+1))
 		}
-		if lodNames, ok := gameMeshes[meshName]; ok && !cfg.Model.IncludeLODS && lodNames[0] != groupName {
+		if lodNames, ok := gameMeshes[meshName]; ok && !cfg.Model.IncludeLODS && !ctx.HasVisibleModelSelection() && lodNames[0] != groupName {
 			continue
 		} else if ok {
 			lodValue = slices.Index(lodNames, groupName)
+		} else if strings.HasPrefix(groupName, "0x") {
+			if rank, ok := unresolvedLODRank[i]; ok {
+				if !cfg.Model.IncludeLODS && !ctx.HasVisibleModelSelection() && rank > 0 {
+					continue
+				}
+				lodValue = rank
+			}
 		}
 
 		var fbxConvertIdx, transformBoneIdxGeo int = -1, -1
@@ -1144,10 +1184,7 @@ func LoadGLTF(ctx *extractor.Context, gpuR io.ReadSeeker, doc *gltf.Document, me
 			}
 
 			if normalAccessor, contains := groupAttr[gltf.NORMAL]; contains {
-				tangentAccessor, contains := groupAttr[gltf.TANGENT]
-				if !contains {
-					return fmt.Errorf("normal present but tangent not present")
-				}
+				tangentAccessor, hasTangent := groupAttr[gltf.TANGENT]
 				var vertexOffset uint32 = 0
 				if previousNormalAccessor != nil && previousNormalAccessor.Count < doc.Accessors[normalAccessor].Count {
 					// Check if there are vertices that still need to be transformed
@@ -1171,10 +1208,11 @@ func LoadGLTF(ctx *extractor.Context, gpuR io.ReadSeeker, doc *gltf.Document, me
 						return err
 					}
 
-					bufferOffset = doc.Accessors[tangentAccessor].ByteOffset + doc.BufferViews[vertexBuffer].ByteOffset
-					err = TransformVertices(buffer, bufferOffset, stride, vertexOffset, doc.Accessors[tangentAccessor].Count, rotationMatrix)
-					if err != nil {
-						return err
+					if hasTangent {
+						bufferOffset = doc.Accessors[tangentAccessor].ByteOffset + doc.BufferViews[vertexBuffer].ByteOffset
+						if err := TransformVertices(buffer, bufferOffset, stride, vertexOffset, doc.Accessors[tangentAccessor].Count, rotationMatrix); err != nil {
+							return err
+						}
 					}
 					transformedNormals = true
 				}
@@ -1200,7 +1238,7 @@ func LoadGLTF(ctx *extractor.Context, gpuR io.ReadSeeker, doc *gltf.Document, me
 				}
 				err = remapJoints(buffer, stride, bufferOffset, group.NumVertices, indices, doc.Accessors[jointsAccessor].ComponentType, remapList, skeletonMap.BoneIndices)
 				if err != nil {
-					return err
+					return fmt.Errorf("remapping joints for %s: %w", groupName, err)
 				}
 				remapped[*groupIndices] = true
 			}

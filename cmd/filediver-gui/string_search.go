@@ -718,23 +718,27 @@ func isSubtitleString(value string) bool {
 }
 
 func (a *guiApp) openStringSearchResult(row StringSearchResult) {
+	previous := a.preview
 	if row.OldBuild {
 		if err := a.ensureOlderBuildPreview(); err != nil {
 			return
 		}
-		oldID := a.preview.ActiveID()
 		a.preview = a.olderBuildPreview
-		if oldID != row.FileID {
-			a.historyPush(oldID, row.FileID)
-			a.preview.LoadFile(a.ctx, row.FileID, a.preferences.PreviewVideoVerticalResolution, stingray.FileID{}, nil)
-		}
 	} else {
-		oldID := a.preview.ActiveID()
-		if oldID != row.FileID {
-			a.historyPush(oldID, row.FileID)
-			a.activateCurrentPreview()
+		a.activateCurrentPreview()
+	}
+	if previous.ActiveID() != row.FileID {
+		a.historyPush(previous.ActiveID(), row.FileID)
+	}
+	if previous != a.preview || a.preview.ActiveID() != row.FileID || a.preview.Err() != nil {
+		if row.OldBuild {
+			a.preview.LoadFile(a.ctx, row.FileID, a.preferences.PreviewVideoVerticalResolution, stingray.FileID{}, nil)
+		} else {
 			a.preview.LoadFile(a.ctx, row.FileID, a.preferences.PreviewVideoVerticalResolution, a.gameData.ColorGrading, a.gameData.EntityVarMapping)
 		}
+	}
+	if id, err := strconv.ParseUint(row.ID, 10, 32); err == nil {
+		a.preview.FocusString(row.FileID, uint32(id))
 	}
 	imgui.SetWindowFocusStr(fnt.I.Preview + " Preview")
 }

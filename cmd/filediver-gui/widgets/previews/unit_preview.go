@@ -27,6 +27,7 @@ import (
 	"github.com/xypwn/filediver/datalibrary/enum"
 	"github.com/xypwn/filediver/dds"
 	"github.com/xypwn/filediver/stingray"
+	"github.com/xypwn/filediver/stingray/bones"
 	"github.com/xypwn/filediver/stingray/entity"
 	"github.com/xypwn/filediver/stingray/level"
 	"github.com/xypwn/filediver/stingray/prefab"
@@ -76,6 +77,7 @@ type unitPreviewObject struct {
 	animSkinMatrices   []mgl32.Mat4
 	animNormalMatrices []mgl32.Mat4
 	name               stingray.Hash
+	sourceMeshName     stingray.ThinHash
 
 	numVertices        int32
 	numIndices         []int32
@@ -128,6 +130,7 @@ type unitPreviewNode struct {
 	parent          stingray.Hash
 	mountParentUnit stingray.FileID
 	mountBoneIndex  int
+	mountRoute      string
 }
 
 // SceneOverlayKind identifies level helper geometry that is useful to inspect
@@ -154,6 +157,7 @@ const rendererHelperUnitPrefix = "core/stingray_renderer/helper_units/"
 
 var decalBoxUnitHash = stingray.Sum("core/stingray_renderer/helper_units/decals/decal_box")
 var decalBoxLongRangeUnitHash = stingray.Sum("core/stingray_renderer/helper_units/decals/decal_box_long_range")
+var cyFleetShip01UnitHash = stingray.Sum("content/objectives/obj_cyborgs/cyborg_orbital_cannon/cy_fleet_ship_01")
 
 var armorCamos = []enum.CamouflageType{
 	enum.CamouflageType_Default,
@@ -171,8 +175,9 @@ type UnitPreviewState struct {
 	hideLevelGround bool
 	isHelldivers1   bool
 
-	getResource        GetResourceFunc
-	resolveHD1Material ResolveHD1MaterialFunc
+	getResource            GetResourceFunc
+	resolveHD1Material     ResolveHD1MaterialFunc
+	resolveTerrainMaterial func() (stingray.FileID, bool)
 
 	nodes    map[stingray.Hash]unitPreviewNode
 	root     unitPreviewNode
@@ -248,6 +253,7 @@ type UnitPreviewState struct {
 	skeletonPositions           map[stingray.FileID][]mgl32.Vec3
 	skeletonBoneIndices         map[stingray.FileID][]int
 	rootUnitInfo                *unit.Info
+	rootBonesInfo               *bones.Info
 	animationBoneMap            []int
 	animationLocals             []mgl32.Mat4
 	animationGlobals            []mgl32.Mat4
@@ -449,6 +455,14 @@ func (pv *UnitPreviewState) SetAnimationEnabled(enabled bool) {
 	pv.animationEnabled = enabled
 }
 
+func (pv *UnitPreviewState) SetRootBonesInfo(info *bones.Info) {
+	pv.rootBonesInfo = info
+}
+
+func (pv *UnitPreviewState) SetShowSkeleton(show bool) {
+	pv.showSkeleton = show
+}
+
 func (pv *UnitPreviewState) SetAnimationResources(ids []stingray.FileID) {
 	pv.animationResourceIDs = append(pv.animationResourceIDs[:0], ids...)
 }
@@ -496,6 +510,7 @@ func (pv *UnitPreviewState) ReleaseLoadedUnit() {
 	pv.mountedAttachmentNodes = nil
 	pv.mountedAttachmentWarnings = nil
 	pv.rootUnitInfo = nil
+	pv.rootBonesInfo = nil
 	pv.animationBoneMap = nil
 	pv.animationLocals = nil
 	pv.animationGlobals = nil
@@ -550,6 +565,10 @@ func (pv *UnitPreviewState) SetSceneOverlayVisible(kind SceneOverlayKind, visibl
 		pv.sceneOverlayVisible = make(map[SceneOverlayKind]bool)
 	}
 	pv.sceneOverlayVisible[kind] = visible
+}
+
+func (pv *UnitPreviewState) supportsSceneOverlayVisibility() bool {
+	return pv.rootHash.Type == LEVEL || pv.rootHash.Type == PREFAB
 }
 
 func (pv *UnitPreviewState) setNodeSceneOverlay(nodeHash stingray.Hash, unitID stingray.FileID) {
@@ -740,9 +759,52 @@ func (pv *UnitPreviewState) UpdateAssetOverrides(entityInfo *entity.Entity) {
 	if entityChanged {
 		pv.refreshRockAssetGrading()
 	}
+	pv.RefreshTerrainMaterialBindings()
 
 	if err := pv.finalizeObjectMaterials(); err != nil {
 		fmt.Printf("finalizing override materials: %v\n", err)
+	}
+}
+
+// RefreshTerrainMaterialBindings replaces the generated terrain placeholder
+// material with the selected planet's real terrain projector material. If the
+// build has no usable projector, the existing procedural fallback remains.
+func (pv *UnitPreviewState) RefreshTerrainMaterialBindings() {
+	if pv == nil || pv.ml == nil || pv.resolveTerrainMaterial == nil {
+		return
+	}
+	for unitID, meshes := range pv.objects {
+		if unitID.Type != UNIT {
+			continue
+		}
+		object, ok := meshes["terrain"]
+		if !ok {
+			continue
+		}
+		for index, current := range object.materials {
+			desiredID := stingray.NewFileID(unitID.Name, MATERIAL)
+			var parsed *material.Material
+			if projectorID, found := pv.resolveTerrainMaterial(); found {
+				if projector, err := loadMaterialInfo(pv.getResource, projectorID); err == nil && projector != nil {
+					desiredID = projectorID
+					parsed = projector
+				}
+			}
+			desiredOverride := desiredID
+			if pv.getOverride != nil {
+				desiredOverride = pv.getOverride(desiredID)
+			}
+			if current.ID() == desiredID && current.GetOverride() == desiredOverride {
+				continue
+			}
+			name := current.Name()
+			shown := current.Shown()
+			pv.ml.DeleteMaterial(current)
+			updated := pv.ml.LoadMaterial(desiredID, name, shown, parsed, nil, unitID)
+			updated.SetOverride(desiredOverride)
+			object.materials[index] = updated
+		}
+		pv.objects[unitID]["terrain"] = object
 	}
 }
 
@@ -787,15 +849,66 @@ var vistaMeshes = map[stingray.ThinHash]string{
 	stingray.ThinHash{Value: 0x4101fd70}: "g_slice_nnw",
 }
 
-func (pv *UnitPreviewState) loadMeshes(meshInfos []unit.MeshInfo, meshLayouts []unit.MeshLayout, gpuData []byte) (map[string]unit.Mesh, map[string]bool, error) {
+func meshIndexCount(info unit.MeshInfo) int {
+	count := 0
+	for _, group := range info.Groups {
+		count += int(group.NumIndices)
+	}
+	return count
+}
+
+func isAuxiliaryUnresolvedMesh(
+	info unit.MeshInfo,
+	lookupThinHash func(stingray.ThinHash) string,
+	unitMaterials map[stingray.ThinHash]stingray.Hash,
+	lookupHash func(stingray.Hash) string,
+) bool {
+	if info.Header.MeshType == unit.MeshTypeUnknown00 {
+		return true
+	}
+	if len(info.Materials) == 0 {
+		return false
+	}
+	for _, matSlot := range info.Materials {
+		matName := lookupThinHash(matSlot)
+		shown := materialShown(matName)
+		if shown && strings.HasPrefix(matName, "0x") && lookupHash != nil && unitMaterials != nil {
+			if matHash, ok := unitMaterials[matSlot]; ok {
+				shown = materialShown(lookupHash(matHash))
+			}
+		}
+		if shown {
+			return false
+		}
+	}
+	return true
+}
+
+func selectUnitMeshesForPreview(
+	unitHash stingray.Hash,
+	meshInfos []unit.MeshInfo,
+	lodGroups []unit.LODGroup,
+	requestedLOD int,
+	lookupThinHash func(stingray.ThinHash) string,
+	unitMaterials map[stingray.ThinHash]stingray.Hash,
+	lookupHash func(stingray.Hash) string,
+) (map[string]int, map[string]bool, int) {
+	if lookupThinHash == nil {
+		lookupThinHash = func(h stingray.ThinHash) string { return h.String() }
+	}
+	resolveMeshName := func(h stingray.ThinHash) string {
+		meshName := lookupThinHash(h)
+		if vistaName, contains := vistaMeshes[h]; contains {
+			return vistaName
+		}
+		return meshName
+	}
+
 	minLods := make(map[string]int)
 	objects := make(map[string]map[string]int)
+	maxLODLevel := 0
 	for idx, info := range meshInfos {
-		meshName := pv.lookupThinHash(info.Header.MeshName)
-		vistaName, contains := vistaMeshes[info.Header.MeshName]
-		if contains {
-			meshName = vistaName
-		}
+		meshName := resolveMeshName(info.Header.MeshName)
 		if strings.HasPrefix(meshName, "0x") {
 			continue
 		}
@@ -803,7 +916,6 @@ func (pv *UnitPreviewState) loadMeshes(meshInfos []unit.MeshInfo, meshLayouts []
 		if object == nil || object[2] == "" {
 			continue
 		}
-		fmt.Printf("Found object:\n    name: %v\n    shadow/rubble: %v\n    index: %v\n    LOD: %v\n", object[2], object[3], object[4], object[4])
 		// rubble/shadow/rubble_shadow
 		objectName := object[2]
 		if object[3] != "" {
@@ -811,7 +923,7 @@ func (pv *UnitPreviewState) loadMeshes(meshInfos []unit.MeshInfo, meshLayouts []
 		}
 		if lod := strings.TrimPrefix(object[4], "LOD"); lod != "" {
 			if level, err := strconv.Atoi(lod); err == nil {
-				pv.maxLODLevel = max(pv.maxLODLevel, level)
+				maxLODLevel = max(maxLODLevel, level)
 			}
 		}
 		foundObject, ok := objects[objectName]
@@ -823,17 +935,159 @@ func (pv *UnitPreviewState) loadMeshes(meshInfos []unit.MeshInfo, meshLayouts []
 	}
 
 	for object, lods := range objects {
-		chosenLod, chosenIdx := chooseMeshLOD(lods, pv.lodLevel)
-		if chosenLod == "" {
-			chosenLod = "<base-mesh>"
-		}
-		fmt.Printf("choosing %v as min lod for object %v\n", chosenLod, object)
+		_, chosenIdx := chooseMeshLOD(lods, requestedLOD)
 		minLods[object] = chosenIdx
 	}
 
-	meshesToLoad := make([]uint32, 0)
 	shownDefault := make(map[string]bool)
-	// if we don't have any idea what the lods are, just fall back to original behavior
+	hasVisibleNamed := false
+	for object := range minLods {
+		isVisibleRubble := strings.HasPrefix(object, "rubble") &&
+			!strings.Contains(object, "shadow") &&
+			!strings.Contains(object, "cull") &&
+			!strings.Contains(object, "coll")
+		if !strings.HasPrefix(object, "0x") &&
+			(strings.Contains(object, "shadow") ||
+				strings.HasPrefix(object, "c_") ||
+				(!isVisibleRubble && strings.HasSuffix(object, "_c")) ||
+				strings.Contains(object, "cull") ||
+				strings.Contains(object, "coll") ||
+				(!isVisibleRubble && strings.HasSuffix(object, "rubble") && !strings.Contains(object, "rock")) ||
+				(!isVisibleRubble && strings.HasPrefix(object, "rubble") && !strings.Contains(object, "rock")) ||
+				strings.HasSuffix(object, "debris") ||
+				object == "ai_blocker" ||
+				object == "v" ||
+				object == "navigation") {
+			shownDefault[object] = false
+		} else {
+			shownDefault[object] = true
+			hasVisibleNamed = true
+		}
+	}
+
+	inLODGroup := make(map[int]bool)
+	for _, group := range lodGroups {
+		for _, entry := range group.Entries {
+			for _, meshIdx := range entry.Indices {
+				if int(meshIdx) < len(meshInfos) {
+					inLODGroup[int(meshIdx)] = true
+				}
+			}
+		}
+	}
+
+	keepAllVisibleUnresolved := unitHash == cyFleetShip01UnitHash
+	unresolvedKeys := make(map[string]bool)
+	unresolvedFromLODGroup := make(map[string]bool)
+
+	addUnresolvedSelection := func(meshIdx int, fromLODGroup bool) {
+		if meshIdx < 0 || meshIdx >= len(meshInfos) {
+			return
+		}
+		info := meshInfos[meshIdx]
+		meshName := resolveMeshName(info.Header.MeshName)
+		if !strings.HasPrefix(meshName, "0x") || meshIndexCount(info) == 0 {
+			return
+		}
+		key := meshName
+		if existingIdx, exists := minLods[key]; exists {
+			if existingIdx == meshIdx {
+				if fromLODGroup {
+					unresolvedFromLODGroup[key] = true
+				}
+				return
+			}
+			key = fmt.Sprintf("%s_%d", meshName, meshIdx)
+		}
+		minLods[key] = meshIdx
+		unresolvedKeys[key] = true
+		if fromLODGroup {
+			unresolvedFromLODGroup[key] = true
+		}
+		if keepAllVisibleUnresolved {
+			shownDefault[key] = !isAuxiliaryUnresolvedMesh(info, lookupThinHash, unitMaterials, lookupHash)
+		} else {
+			shownDefault[key] = false
+		}
+	}
+
+	for _, group := range lodGroups {
+		entries := make([]unit.LODEntry, 0, len(group.Entries))
+		hasUnresolved := false
+		hasVisibleUnresolved := false
+		for _, entry := range group.Entries {
+			validEntry := false
+			for _, meshIdx := range entry.Indices {
+				if int(meshIdx) >= len(meshInfos) {
+					continue
+				}
+				validEntry = true
+				info := meshInfos[meshIdx]
+				meshName := resolveMeshName(info.Header.MeshName)
+				if strings.HasPrefix(meshName, "0x") && meshIndexCount(info) > 0 {
+					hasUnresolved = true
+					if !isAuxiliaryUnresolvedMesh(info, lookupThinHash, unitMaterials, lookupHash) {
+						hasVisibleUnresolved = true
+					}
+				}
+			}
+			if validEntry {
+				entries = append(entries, entry)
+			}
+		}
+		if len(entries) == 0 || !hasUnresolved {
+			continue
+		}
+		slices.SortStableFunc(entries, func(a, b unit.LODEntry) int {
+			if c := cmp.Compare(b.Detail.Max, a.Detail.Max); c != 0 {
+				return c
+			}
+			return cmp.Compare(b.Detail.Min, a.Detail.Min)
+		})
+		if hasVisibleUnresolved {
+			maxLODLevel = max(maxLODLevel, len(entries)-1)
+		}
+		entryIdx := min(max(requestedLOD, 0), len(entries)-1)
+		for _, meshIdx := range entries[entryIdx].Indices {
+			addUnresolvedSelection(int(meshIdx), true)
+		}
+	}
+
+	for idx := range meshInfos {
+		if inLODGroup[idx] {
+			continue
+		}
+		addUnresolvedSelection(idx, false)
+	}
+
+	if !keepAllVisibleUnresolved && !hasVisibleNamed && len(unresolvedKeys) > 0 {
+		bestLODKey := ""
+		bestLODCount := -1
+		bestAnyKey := ""
+		bestAnyCount := -1
+		for _, key := range slices.Sorted(maps.Keys(unresolvedKeys)) {
+			idx := minLods[key]
+			info := meshInfos[idx]
+			if isAuxiliaryUnresolvedMesh(info, lookupThinHash, unitMaterials, lookupHash) {
+				continue
+			}
+			count := meshIndexCount(info)
+			if unresolvedFromLODGroup[key] && count > bestLODCount {
+				bestLODKey = key
+				bestLODCount = count
+			}
+			if count > bestAnyCount {
+				bestAnyKey = key
+				bestAnyCount = count
+			}
+		}
+		if bestLODKey != "" {
+			shownDefault[bestLODKey] = true
+		} else if bestAnyKey != "" {
+			shownDefault[bestAnyKey] = true
+		}
+	}
+
 	if len(minLods) == 0 {
 		highestDetailIdx := -1
 		highestDetailCount := -1
@@ -845,81 +1099,110 @@ func (pv *UnitPreviewState) loadMeshes(meshInfos []unit.MeshInfo, meshLayouts []
 				}
 			}
 		}
-		if highestDetailIdx == -1 {
-			return nil, nil, fmt.Errorf("unable to find mesh to load")
+		if highestDetailIdx >= 0 {
+			minLods["highest-detail"] = highestDetailIdx
+			shownDefault["highest-detail"] = true
 		}
-		meshesToLoad = append(meshesToLoad, uint32(highestDetailIdx))
-	} else {
-		for object, idx := range minLods {
-			isVisibleRubble := strings.HasPrefix(object, "rubble") &&
-				!strings.Contains(object, "shadow") &&
-				!strings.Contains(object, "cull") &&
-				!strings.Contains(object, "coll")
-			if !strings.HasPrefix(object, "0x") &&
-				(strings.Contains(object, "shadow") ||
-					strings.HasPrefix(object, "c_") ||
-					(!isVisibleRubble && strings.HasSuffix(object, "_c")) ||
-					strings.Contains(object, "cull") ||
-					strings.Contains(object, "coll") ||
-					(!isVisibleRubble && strings.HasSuffix(object, "rubble") && !strings.Contains(object, "rock")) ||
-					(!isVisibleRubble && strings.HasPrefix(object, "rubble") && !strings.Contains(object, "rock")) ||
-					strings.HasSuffix(object, "debris") ||
-					object == "ai_blocker" ||
-					object == "v" ||
-					object == "navigation") {
-				shownDefault[object] = false
+		return minLods, shownDefault, maxLODLevel
+	}
+
+	visible := false
+	for name := range minLods {
+		if shown, ok := shownDefault[name]; !ok || shown {
+			visible = true
+			break
+		}
+	}
+	if !visible {
+		bestName := ""
+		bestSelectedCount := -1
+		for name, idx := range minLods {
+			if idx < 0 || idx >= len(meshInfos) || meshInfos[idx].Header.MeshType == unit.MeshTypeUnknown00 {
+				continue
 			}
-			meshesToLoad = append(meshesToLoad, uint32(idx))
-		}
-		// A resolved collision or shadow name alone does not identify the
-		// visible mesh. Some armor pieces have unnamed LODs and a named
-		// culling mesh; select the largest unresolved mesh in that case.
-		visible := false
-		for name := range minLods {
-			if shown, ok := shownDefault[name]; !ok || shown {
-				visible = true
-				break
+			count := meshIndexCount(meshInfos[idx])
+			if count > bestSelectedCount {
+				bestName = name
+				bestSelectedCount = count
 			}
 		}
-		if !visible {
+		if bestName != "" {
+			shownDefault[bestName] = true
+		} else {
 			best, bestCount := -1, -1
 			for i, info := range meshInfos {
-				if !strings.HasPrefix(pv.lookupThinHash(info.Header.MeshName), "0x") || info.Header.MeshType == unit.MeshTypeUnknown00 {
+				if !strings.HasPrefix(resolveMeshName(info.Header.MeshName), "0x") || info.Header.MeshType == unit.MeshTypeUnknown00 {
 					continue
 				}
-				count := 0
-				for _, group := range info.Groups {
-					count += int(group.NumIndices)
-				}
+				count := meshIndexCount(info)
 				if count > bestCount {
 					best, bestCount = i, count
 				}
 			}
 			if best >= 0 {
 				minLods["unresolved highest-detail"] = best
-				meshesToLoad = append(meshesToLoad, uint32(best))
+				shownDefault["unresolved highest-detail"] = true
 			}
 		}
 	}
+	return minLods, shownDefault, maxLODLevel
+}
 
-	meshes := make(map[string]unit.Mesh)
-	{
-		var err error
-		meshMap, err := unit.LoadMeshes(bytes.NewReader(gpuData), meshInfos, meshLayouts, meshesToLoad)
+func (pv *UnitPreviewState) loadMeshes(
+	unitHash stingray.Hash,
+	meshInfos []unit.MeshInfo,
+	meshLayouts []unit.MeshLayout,
+	lodGroups []unit.LODGroup,
+	unitMaterials map[stingray.ThinHash]stingray.Hash,
+	gpuData []byte,
+) (map[string]unit.Mesh, map[string]bool, error) {
+	selected, shownDefault, maxLODLevel := selectUnitMeshesForPreview(
+		unitHash,
+		meshInfos,
+		lodGroups,
+		pv.lodLevel,
+		pv.lookupThinHash,
+		unitMaterials,
+		pv.lookupHash,
+	)
+	pv.maxLODLevel = max(pv.maxLODLevel, maxLODLevel)
+	if len(selected) == 0 {
+		// Some level props contain only helper/unresolved mesh records. Treat an
+		// empty renderable set as an empty prop so it cannot abort the whole level.
+		return map[string]unit.Mesh{}, map[string]bool{}, nil
+	}
+
+	meshesToLoad := make([]uint32, 0, len(selected))
+	seenIndices := make(map[int]bool, len(selected))
+	for _, idx := range selected {
+		if !seenIndices[idx] {
+			seenIndices[idx] = true
+			meshesToLoad = append(meshesToLoad, uint32(idx))
+		}
+	}
+
+	meshes := make(map[string]unit.Mesh, len(selected))
+	loadedIndices := make(map[uint32]unit.Mesh, len(meshesToLoad))
+	for _, idx := range meshesToLoad {
+		meshMap, err := unit.LoadMeshes(bytes.NewReader(gpuData), meshInfos, meshLayouts, []uint32{idx})
 		if err != nil {
-			return nil, nil, err
+			fmt.Printf("[warning] skipping unavailable mesh %s[%d]: %v\n", unitHash, idx, err)
+			continue
 		}
-		if len(minLods) == 0 {
-			meshes["highest-detail"] = meshMap[meshesToLoad[0]]
-			shownDefault["highest-detail"] = true
-		} else {
-			for object, idx := range minLods {
-				if _, contains := shownDefault[object]; !contains {
-					shownDefault[object] = true
-				}
-				meshes[object] = meshMap[uint32(idx)]
-			}
+		if mesh, ok := meshMap[idx]; ok {
+			loadedIndices[idx] = mesh
 		}
+	}
+	for object, idx := range selected {
+		mesh, ok := loadedIndices[uint32(idx)]
+		if !ok {
+			delete(shownDefault, object)
+			continue
+		}
+		if _, contains := shownDefault[object]; !contains {
+			shownDefault[object] = true
+		}
+		meshes[object] = mesh
 	}
 	return meshes, shownDefault, nil
 }
@@ -1167,6 +1450,7 @@ func (pv *UnitPreviewState) Clear() {
 	pv.mountedAttachmentsLoaded = false
 	pv.mountedAttachmentNodes = nil
 	pv.mountedAttachmentWarnings = nil
+	pv.rootBonesInfo = nil
 	pv.ml.DeleteAssetGradingLut()
 }
 
@@ -1311,7 +1595,11 @@ func (pv *UnitPreviewState) LoadLevel(fileID stingray.Hash, mainData []byte, ent
 			return fmt.Errorf("loading %v.unit data in %v.level: %v", pv.lookupHash(unit.Hash), pv.lookupHash(fileID), err)
 		}
 		if !exists {
-			return fmt.Errorf("%v.unit in %v.level does not exist", pv.lookupHash(unit.Hash), pv.lookupHash(fileID))
+			fmt.Printf("[warning] skipping missing unit %v in level %v\n", pv.lookupHash(unit.Hash), pv.lookupHash(fileID))
+			node := pv.nodes[unit.UUID]
+			node.children = nil
+			pv.nodes[unit.UUID] = node
+			continue
 		}
 
 		// Some units won't have GPU data but will have terrain or geometry group info
@@ -1546,7 +1834,8 @@ func (pv *UnitPreviewState) loadPrefabInfo(fileID stingray.FileID, info *prefab.
 			return contents, fmt.Errorf("loading %v.unit data in %v.prefab: %v", pv.lookupHash(unit.Hash), pv.lookupHash(fileID.Name), err)
 		}
 		if !exists {
-			return contents, fmt.Errorf("%v.unit in %v.prefab does not exist", pv.lookupHash(unit.Hash), pv.lookupHash(fileID.Name))
+			fmt.Printf("[warning] skipping missing unit %v in prefab %v\n", pv.lookupHash(unit.Hash), pv.lookupHash(fileID.Name))
+			continue
 		}
 
 		// Some units won't have GPU data but will have terrain or geometry group info
@@ -1581,7 +1870,8 @@ func (pv *UnitPreviewState) loadPrefabInfo(fileID stingray.FileID, info *prefab.
 			return contents, fmt.Errorf("loading %v.prefab data in %v.prefab: %v", pv.lookupHash(prefab.Path), pv.lookupHash(fileID.Name), err)
 		}
 		if !exists {
-			return contents, fmt.Errorf("%v.prefab in %v.prefab does not exist", pv.lookupHash(prefab.Path), pv.lookupHash(fileID.Name))
+			fmt.Printf("[warning] skipping missing nested prefab %v in prefab %v\n", pv.lookupHash(prefab.Path), pv.lookupHash(fileID.Name))
+			continue
 		}
 
 		nestedChildren, err = pv.loadPrefab(prefabID, prefabMainData)
@@ -1607,6 +1897,7 @@ func (pv *UnitPreviewState) LoadUnit(fileID stingray.Hash, mainData, gpuData []b
 	}
 	pv.lodLevel = 0
 	pv.maxLODLevel = 0
+	pv.rootBonesInfo = nil
 	unitID := stingray.NewFileID(fileID, UNIT)
 	if pv.damageOverlayUnit != unitID {
 		pv.damageOverlayBoxes = nil
@@ -1734,6 +2025,13 @@ func (pv *UnitPreviewState) loadUnit(fileID stingray.FileID, mainData, gpuData [
 		pv.unitInfos[fileID] = info
 		if fileID == pv.rootHash && fileID.Type == UNIT {
 			pv.rootUnitInfo = info
+			if pv.rootBonesInfo == nil && info.BonesHash.Value != 0 {
+				if bonesData, exists, bonesErr := pv.getResource(stingray.NewFileID(info.BonesHash, stingray.Sum("bones")), stingray.DataMain); bonesErr == nil && exists {
+					if parsedBones, parseErr := bones.LoadBones(bytes.NewReader(bonesData)); parseErr == nil {
+						pv.rootBonesInfo = parsedBones
+					}
+				}
+			}
 		}
 		if fileID == pv.rootHash && pv.animationEnabled {
 			pv.loadLinkedAnimations(info)
@@ -1767,7 +2065,7 @@ func (pv *UnitPreviewState) loadUnit(fileID stingray.FileID, mainData, gpuData [
 	if pv.isHelldivers1 {
 		// HD1 unit records contain their own vertex and index buffers.
 	} else if len(info.MeshInfos) > 0 && info.GeometryGroup.Value == 0x0 {
-		meshes, defaultShown, err = pv.loadMeshes(info.MeshInfos, info.MeshLayouts, gpuData)
+		meshes, defaultShown, err = pv.loadMeshes(fileID.Name, info.MeshInfos, info.MeshLayouts, info.LODGroups, info.Materials, gpuData)
 		if err != nil {
 			return err
 		}
@@ -1835,7 +2133,20 @@ func (pv *UnitPreviewState) loadUnit(fileID stingray.FileID, mainData, gpuData [
 		} else if err != nil {
 			return fmt.Errorf("failed to load %v.geometry_group gpu data: %v", info.GeometryGroup.String(), err)
 		}
-		meshes, defaultShown, err = pv.loadMeshes(meshInfos, geoGroup.MeshLayouts, geoGPU)
+		var geoLODGroups []unit.LODGroup
+		if len(info.LODGroups) > 0 && len(meshInfos) == len(info.MeshInfos) {
+			aligned := true
+			for idx := range meshInfos {
+				if meshInfos[idx].Header.MeshName != info.MeshInfos[idx].Header.MeshName {
+					aligned = false
+					break
+				}
+			}
+			if aligned {
+				geoLODGroups = info.LODGroups
+			}
+		}
+		meshes, defaultShown, err = pv.loadMeshes(fileID.Name, meshInfos, geoGroup.MeshLayouts, geoLODGroups, info.Materials, geoGPU)
 		if err != nil {
 			return err
 		}
@@ -1900,7 +2211,11 @@ func (pv *UnitPreviewState) loadUnit(fileID stingray.FileID, mainData, gpuData [
 			continue
 		}
 
-		object := unitPreviewObject{boneIndex: int(mesh.Info.Header.TransformIdx), skeletonMapIndex: -1}
+		object := unitPreviewObject{
+			boneIndex:        int(mesh.Info.Header.TransformIdx),
+			skeletonMapIndex: -1,
+			sourceMeshName:   mesh.Info.Header.MeshName,
+		}
 		object.matrix = info.Bones[mesh.Info.Header.TransformIdx].Matrix
 		object.bindMatrix = object.matrix
 		if pv.animationEnabled && (fileID == pv.rootHash || pv.armorAnimationMode) && mesh.Info.Header.SkeletonMapIdx >= 0 &&
@@ -1954,11 +2269,30 @@ func (pv *UnitPreviewState) loadUnit(fileID stingray.FileID, mainData, gpuData [
 				if materialName, ok := info.MaterialNames[matID]; ok {
 					name = materialName
 				}
+				// TerrainInfo meshes use a synthetic material slot whose thin hash is
+				// Sum("terrain"). "terrain" is not present in every build's thin-hash
+				// dictionary, so identify it by hash instead of its display string.
+				terrainPlaceholder := matID == stingray.Sum("terrain").Thin() && matFileName == fileID.Name
+				if terrainPlaceholder {
+					name = "terrain"
+				}
 				materialID := stingray.NewFileID(matFileName, MATERIAL)
 
 				var mat *material.Material
 				var err error
-				if pv.isHelldivers1 {
+				terrainMaterialResolved := false
+				if terrainPlaceholder && pv.resolveTerrainMaterial != nil {
+					if projectorID, found := pv.resolveTerrainMaterial(); found {
+						if projector, projectorErr := loadMaterialInfo(pv.getResource, projectorID); projectorErr == nil && projector != nil {
+							materialID = projectorID
+							mat = projector
+							terrainMaterialResolved = true
+						} else if projectorErr != nil {
+							fmt.Printf("[warning] loading selected terrain projector %v: %v\n", pv.lookupHash(projectorID.Name), projectorErr)
+						}
+					}
+				}
+				if !terrainMaterialResolved && pv.isHelldivers1 {
 					if pv.resolveHD1Material != nil {
 						resolvedID, materialData, exists, resolveErr := pv.resolveHD1Material(fileID, matID)
 						if resolveErr != nil {
@@ -1975,7 +2309,7 @@ func (pv *UnitPreviewState) loadUnit(fileID stingray.FileID, mainData, gpuData [
 							})
 						}
 					}
-				} else {
+				} else if !terrainMaterialResolved {
 					mat, err = loadMaterialInfo(pv.getResource, materialID)
 				}
 				if err != nil {
@@ -2994,6 +3328,18 @@ func (pv *UnitPreviewState) previewBaseSceneModelMatrix(modelPos mgl32.Vec4) mgl
 	return pv.model.Mul4(mgl32.Translate3D(modelPos[0], modelPos[1], modelPos[2]))
 }
 
+func computePanModelDelta(mdX, mdY, viewHeight, viewDistance, vfov float32, view, model mgl32.Mat4) mgl32.Vec4 {
+	if viewHeight <= 0 || viewDistance <= 0 {
+		return mgl32.Vec4{}
+	}
+	camRight := mgl32.Vec3{view.At(0, 0), view.At(0, 1), view.At(0, 2)}
+	camUp := mgl32.Vec3{view.At(1, 0), view.At(1, 1), view.At(1, 2)}
+	worldPerPixel := (2.0 * viewDistance * float32(math.Tan(float64(vfov)/2.0))) / viewHeight
+	worldDelta := camRight.Mul(mdX * worldPerPixel).Add(camUp.Mul(-mdY * worldPerPixel))
+	modelDelta := model.Inv().Mul4x1(worldDelta.Vec4(0.0))
+	return modelDelta.Vec3().Vec4(0.0)
+}
+
 var aabbIndices = [12 * 3]uint32{
 	1, 2, 0,
 	1, 3, 2,
@@ -3214,7 +3560,7 @@ func (pv *UnitPreviewState) drawLists(size imgui.Vec2, model, view, projection m
 		gl.DepthMask(!drawingOverlays)
 		for _, fileId := range sortedFileIds {
 			overlayKind := pv.sceneOverlayKind(fileId, "")
-			if pv.rootHash.Type == LEVEL && overlayKind != SceneOverlayNone && !pv.SceneOverlayVisible(overlayKind) {
+			if pv.supportsSceneOverlayVisibility() && overlayKind != SceneOverlayNone && !pv.SceneOverlayVisible(overlayKind) {
 				continue
 			}
 			if passes == 2 && (overlayKind != SceneOverlayNone) != drawingOverlays {
@@ -3564,7 +3910,7 @@ func (pv *UnitPreviewState) getDrawNodeRecursiveFunc(drawCallback func(stingray.
 		if !curr.shown {
 			return
 		}
-		if pv.rootHash.Type == LEVEL && curr.overlayKind != SceneOverlayNone && !pv.SceneOverlayVisible(curr.overlayKind) {
+		if pv.supportsSceneOverlayVisibility() && curr.overlayKind != SceneOverlayNone && !pv.SceneOverlayVisible(curr.overlayKind) {
 			return
 		}
 		for _, childHash := range curr.children {
@@ -3610,20 +3956,14 @@ func (pv *UnitPreviewState) Draw(previewId string) {
 
 			if imgui.IsItemActive() {
 				md := io.MouseDelta()
-				md4 := mgl32.Vec4{md.X, -md.Y, 0.0, 1.0}
-				if io.KeyShift() && md4.Vec2().LenSqr() > 0 {
-					modelPos, _, view, projection := pv.computeMVP(viewSize.X/viewSize.Y, false)
-					modelViewProj := projection.Mul4(view).Mul4(pv.model)
-					invModelViewProjection := modelViewProj.Inv()
-
-					projected := modelViewProj.Mul4x1(modelPos.Vec3().Vec4(1.0))
-					// Set depth to current model position
-					md4[2] = projected.Z() / projected.W()
-
-					positionDelta := invModelViewProjection.Mul4x1(md4)
-					positionDelta = positionDelta.Mul(1 / positionDelta.W())
-					pv.modelPos = modelPos.Add(positionDelta.Mul(io.DeltaTime() / 2).Vec3().Vec4(0.0))
-				} else {
+				if io.KeyShift() {
+					if (md.X != 0 || md.Y != 0) && viewSize.Y > 0 {
+						modelPos, _, view, _ := pv.computeMVP(viewSize.X/viewSize.Y, false)
+						delta := computePanModelDelta(md.X, md.Y, viewSize.Y, pv.viewDistance, pv.vfov, view, pv.model)
+						pv.modelPos = modelPos.Add(delta)
+						pv.autoZoomEnabled = false
+					}
+				} else if !io.KeyShift() {
 					pv.viewRotation = pv.viewRotation.Add(mgl32.Vec2{md.X, md.Y}.Mul(-0.01))
 					pv.viewRotation[1] = mgl32.Clamp(pv.viewRotation[1], -1.55, 1.55)
 				}
@@ -3769,6 +4109,9 @@ func (pv *UnitPreviewState) Draw(previewId string) {
 			dl := imgui.WindowDrawList()
 			if pv.showDamageReadout && pv.rootHash.Type == UNIT && pv.damageOverlayLoaded {
 				pv.drawDamageOverlayReadouts(dl, pos, size)
+			}
+			if pv.showSkeleton {
+				pv.drawBoneHoverOverlay(dl, pos, size)
 			}
 
 			// Scale indicator
@@ -4133,21 +4476,27 @@ func (pv *UnitPreviewState) Draw(previewId string) {
 	if imgui.Button(label) {
 		pv.treeViewShown = !pv.treeViewShown
 	}
-	if pv.rootHash.Type == LEVEL {
+	if pv.supportsSceneOverlayVisibility() {
 		imgui.SameLine()
 		if imgui.Button("Visibility") {
 			imgui.OpenPopupStr("##LevelVisibility")
 		}
-		imgui.SetItemTooltip("Level visibility options")
+		imgui.SetItemTooltip("Scene visibility options")
 		if imgui.BeginPopup("##LevelVisibility") {
-			hideGround := pv.hideLevelGround
-			if imgui.Checkbox("Hide ground patch", &hideGround) {
-				pv.SetHideLevelGround(hideGround)
+			if pv.rootHash.Type == LEVEL {
+				hideGround := pv.hideLevelGround
+				if imgui.Checkbox("Hide ground patch", &hideGround) {
+					pv.SetHideLevelGround(hideGround)
+				}
+				imgui.SetItemTooltip("Hide the generated terrain patch used as the level's ground preview.")
 			}
-			imgui.SetItemTooltip("Hide the generated terrain patch used as the level's ground preview.")
 
 			volumeVisible := pv.SceneOverlayVisible(SceneOverlayVolumes)
-			if imgui.Checkbox("Level volume helpers", &volumeVisible) {
+			volumeLabel := "Level volume helpers"
+			if pv.rootHash.Type == PREFAB {
+				volumeLabel = "Trigger and kill volumes"
+			}
+			if imgui.Checkbox(volumeLabel, &volumeVisible) {
 				pv.SetSceneOverlayVisible(SceneOverlayVolumes, volumeVisible)
 			}
 			imgui.SetItemTooltip("Show or hide tutorial triggers, kill zones, and landing-zone markers.")

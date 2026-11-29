@@ -202,30 +202,49 @@ func addSimplePath(cmds []xaml.PathCmd, adder rasterx.Adder) {
 
 type XamlPreview struct {
 	*ImagePreview
+	layout             *xamlLayoutDocument
+	layoutMode         bool
+	showLayoutOutlines bool
+	showLayoutBindings bool
 }
 
 func NewXamlPreview() *XamlPreview {
 	return &XamlPreview{
-		ImagePreview: NewImagePreview(),
+		ImagePreview:       NewImagePreview(),
+		showLayoutBindings: true,
 	}
 }
 
 func (pv *XamlPreview) LoadXaml(src []byte) error {
 	pv.Flags = MultipleImages
+	pv.layout = nil
+	pv.layoutMode = false
+	pv.LoadImages(nil)
 
 	srXaml, err := xaml.LoadXAML(bytes.NewReader(src))
 	if err != nil {
 		return err
 	}
+	if layout, layoutErr := parseXamlLayoutDocument(srXaml.Data); layoutErr == nil {
+		pv.layout = layout
+	}
 
 	if !bytes.HasPrefix(srXaml.Data, []byte("<ResourceDictionary")) {
-		return xaml.ErrNoResources
+		if pv.layout == nil {
+			return xaml.ErrNoResources
+		}
+		pv.layoutMode = true
+		return nil
 	}
 
 	var resources xaml.ResourceDictionary
 	err = xml.Unmarshal(srXaml.Data, &resources)
 	if err != nil {
-		return err
+		if pv.layout == nil {
+			return err
+		}
+		pv.layoutMode = true
+		return nil
 	}
 
 	var imgs []image.Image
@@ -420,5 +439,71 @@ func (pv *XamlPreview) LoadXaml(src []byte) error {
 	for i, s := range imgInfoTexts {
 		pv.Images[i].DrawInfo = func() { imgui.TextUnformatted(s) }
 	}
+	if len(pv.Images) == 0 && pv.layout != nil {
+		pv.layoutMode = true
+	}
 	return nil
+}
+
+func (pv *XamlPreview) Draw(name string) {
+	if pv.layout == nil {
+		pv.ImagePreview.Draw(name)
+		return
+	}
+	if pv.layoutMode {
+		if len(pv.Images) > 0 {
+			if imgui.Button("Vector assets") {
+				pv.layoutMode = false
+			}
+			imgui.SameLine()
+		}
+		imgui.Checkbox("Element outlines", &pv.showLayoutOutlines)
+		imgui.SameLine()
+		imgui.Checkbox("Show bindings", &pv.showLayoutBindings)
+		imgui.TextDisabled("Approximate layout · dynamic bindings and custom controls use placeholders")
+		pv.drawLayout(name)
+		return
+	}
+	if imgui.Button("Layout preview") {
+		pv.layoutMode = true
+	}
+	imgui.SameLine()
+	pv.ImagePreview.Draw(name)
+}
+
+func (pv *XamlPreview) drawLayout(name string) {
+	imgui.PushIDStr(name + "##xaml-layout")
+	defer imgui.PopID()
+	size := imgui.ContentRegionAvail()
+	if size.X < 80 || size.Y < 80 {
+		return
+	}
+	if imgui.BeginChildStrV("##layout canvas", size, 0, 0) {
+		pos := imgui.CursorScreenPos()
+		area := imgui.ContentRegionAvail()
+		dl := imgui.WindowDrawList()
+		dl.AddRectFilled(pos, pos.Add(area), imgui.ColorU32Vec4(imgui.NewVec4(0.10, 0.11, 0.13, 1)))
+		if pv.layout == nil || pv.layout.VisualRoot == nil || pv.layout.Width <= 0 || pv.layout.Height <= 0 {
+			imgui.SetCursorScreenPos(pos.Add(imgui.NewVec2(12, 12)))
+			imgui.TextDisabled("No renderable visual tree found in this XAML resource")
+		} else {
+			scale := min(float64(area.X)/pv.layout.Width, float64(area.Y)/pv.layout.Height)
+			if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
+				scale = 1
+			}
+			viewSize := imgui.NewVec2(float32(pv.layout.Width*scale), float32(pv.layout.Height*scale))
+			origin := pos.Add(area.Sub(viewSize).Div(2))
+			viewMax := origin.Add(viewSize)
+			dl.AddRectFilled(origin, viewMax, imgui.ColorU32Vec4(imgui.NewVec4(0.055, 0.062, 0.075, 1)))
+			dl.AddRectV(origin, viewMax, imgui.ColorU32Vec4(imgui.NewVec4(0.64, 0.70, 0.78, 0.9)), 0, 0, imgui.DrawFlagsNone)
+			dl.PushClipRectV(origin, viewMax, false)
+			for _, element := range pv.layout.Elements {
+				drawXamlLayoutElement(dl, element, origin, scale, pv.showLayoutOutlines, pv.showLayoutBindings)
+			}
+			dl.PopClipRect()
+			label := fmt.Sprintf("%s · %.0f × %.0f", pv.layout.VisualRoot.Tag, pv.layout.Width, pv.layout.Height)
+			dl.AddTextVec2(origin.Add(imgui.NewVec2(5, 4)), imgui.ColorU32Col(imgui.ColTextDisabled), label)
+		}
+	}
+	imgui.EndChild()
 }

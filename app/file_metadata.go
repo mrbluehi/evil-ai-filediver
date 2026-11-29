@@ -34,7 +34,7 @@ type FileMetadata struct {
 	Language        stingray.ThinHash   `help:"Strings language" example:"\"us\""`
 	BaseMaterial    stingray.Hash       `help:"Materials' parent"`
 	TextureSlots    []stingray.ThinHash `help:"Material texture slot names"`
-	TextureNames    []stingray.Hash     `help:"Material texture names"`
+	TextureNames    []stingray.Hash     `help:"Textures referenced by this material or terrain unit"`
 }
 
 // String representation for metadata types

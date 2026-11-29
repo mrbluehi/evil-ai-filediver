@@ -134,26 +134,18 @@ func getFileMetadata(dataDir *stingray.DataDir, thinHashes map[stingray.ThinHash
 		meta.addAvailableFields("Name", "Type", "Archives")
 		switch fileID.Type {
 		case stingray.Sum("texture"):
-			const stingrayHeaderSize = 0xc0
-			const textureHeaderSize = stingrayHeaderSize + 0x04 /*DDS magic*/ + 0x7c /*DDS header*/ + 0x14 /*DXT10 header*/
-			b, err := dataDir.ReadAtMost(fileID, stingray.DataMain, textureHeaderSize)
-			if err != nil {
-				// ignore for now
-				continue
-			}
-			bR := bytes.NewReader(b)
-			if _, err := bR.Seek(stingrayHeaderSize, io.SeekCurrent); err != nil {
-				// ignore for now
-				continue
-			}
-			info, err := dds.DecodeInfo(bR)
+			info, err := ReadTextureInfo(dataDir, fileID)
 			if err != nil {
 				// ignore for now
 				continue
 			}
 			meta.Width = int(info.Header.Width)
 			meta.Height = int(info.Header.Height)
-			meta.Format = info.DXT10Header.DXGIFormat.String()
+			if info.DXT10Header != nil {
+				meta.Format = info.DXT10Header.DXGIFormat.String()
+			} else if info.Header.PixelFormat.FourCC == [4]byte{'A', 'T', 'I', '2'} {
+				meta.Format = "BC5UNorm"
+			}
 			meta.addAvailableFields("Width", "Height", "Format")
 		case stingray.Sum("strings"):
 			b, err := dataDir.ReadAtMost(fileID, stingray.DataMain, 0x10)
@@ -179,15 +171,12 @@ func getFileMetadata(dataDir *stingray.DataDir, thinHashes map[stingray.ThinHash
 				// ignore for now
 				continue
 			}
-			slots := make([]stingray.ThinHash, 0)
-			textures := make([]stingray.Hash, 0)
-			if mat.Textures != nil {
-				slots = slices.Collect(maps.Keys(mat.Textures))
-				textures = slices.Collect(maps.Values(mat.Textures))
+			// Keep slot and texture indices paired for consumers of the bindings.
+			for slot, texture := range mat.Textures {
+				meta.TextureSlots = append(meta.TextureSlots, slot)
+				meta.TextureNames = append(meta.TextureNames, texture)
 			}
 			meta.BaseMaterial = mat.BaseMaterial
-			meta.TextureSlots = slots
-			meta.TextureNames = textures
 			meta.addAvailableFields("BaseMaterial")
 			meta.addAvailableFields("TextureSlots")
 			meta.addAvailableFields("TextureNames")
@@ -207,6 +196,14 @@ func getFileMetadata(dataDir *stingray.DataDir, thinHashes map[stingray.ThinHash
 				meta.MaterialSlots = append(meta.MaterialSlots, key)
 				meta.MeshMaterials = append(meta.MeshMaterials, value)
 			}
+			for _, terrain := range unitInfo.TerrainInfos {
+				for _, texture := range terrain.Textures {
+					meta.TextureNames = append(meta.TextureNames, texture.Path)
+				}
+			}
+			if len(meta.TextureNames) > 0 {
+				meta.addAvailableFields("TextureNames")
+			}
 			meta.VertexCount, meta.TriangleCount, meta.AllLODTriangles, meta.ModelExtent = unitMeshStats(dataDir, fileID, unitInfo, geometryGroups, thinHashes)
 			meta.ModelSize = unitResourceSize(dataDir, fileID, unitInfo)
 			meta.addAvailableFields("MeshMaterials", "MaterialSlots", "VertexCount", "TriangleCount", "AllLODTriangles", "ModelSize", "ModelExtent")
@@ -214,6 +211,23 @@ func getFileMetadata(dataDir *stingray.DataDir, thinHashes map[stingray.ThinHash
 		metadata[fileID] = meta
 	}
 	return metadata
+}
+
+// ReadTextureInfo reads the DDS header without loading the image or its mips.
+func ReadTextureInfo(dataDir *stingray.DataDir, id stingray.FileID) (dds.Info, error) {
+	const stingrayHeaderSize = 0xc0
+	const ddsHeaderSize = 0x04 + 0x7c + 0x14
+	b, err := dataDir.ReadAtMost(id, stingray.DataMain, stingrayHeaderSize+ddsHeaderSize)
+	if err != nil {
+		return dds.Info{}, err
+	}
+	if bytes.HasPrefix(b, []byte("DDS ")) {
+		return dds.DecodeInfo(bytes.NewReader(b))
+	}
+	if len(b) < stingrayHeaderSize {
+		return dds.Info{}, io.ErrUnexpectedEOF
+	}
+	return dds.DecodeInfo(bytes.NewReader(b[stingrayHeaderSize:]))
 }
 
 var unitMeshObjectRegex = regexp.MustCompile(`^(g_)?(\w*?)_?(cull|shadow|rubble|rubble_shadow|debris|shadowmesh|c)?_?\d*?_?(LOD\d)?$`)
@@ -1038,7 +1052,7 @@ func getSourceExtractFunc(extrCfg appconfig.Config, typ string) (extr extractor.
 }
 
 // Returns path to extracted file/directory.
-func (a *App) ExtractFile(ctx context.Context, id stingray.FileID, outDir string, extrCfg appconfig.Config, runner *exec.Runner, gltfDoc *gltf.Document, archiveIDs []stingray.Hash, printer Printer, statusf func(format string, args ...any)) ([]string, error) {
+func (a *App) ExtractFile(ctx context.Context, id stingray.FileID, outDir string, extrCfg appconfig.Config, runner *exec.Runner, gltfDoc *gltf.Document, archiveIDs []stingray.Hash, printer Printer, statusf func(format string, args ...any), visibleModels *extractor.VisibleModelSelection) ([]string, error) {
 	if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) {
 		return nil, ctxErr
 	}
@@ -1168,6 +1182,9 @@ func (a *App) ExtractFile(ctx context.Context, id stingray.FileID, outDir string
 		},
 		statusf,
 	)
+	if extrCfg.Model.ExportOnlyVisible && visibleModels != nil && visibleModels.Root == id {
+		extrCtx = extrCtx.WithVisibleModelSelection(visibleModels)
+	}
 
 	caser := getLowerCaser(a.Language)
 	planetName := caser.String(extrCfg.Planet.Name)

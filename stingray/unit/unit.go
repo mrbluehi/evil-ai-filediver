@@ -663,6 +663,16 @@ func usesLegacyMeshLayoutFormats(layout MeshLayout) bool {
 	return !currentValid || currentSize > stride || (legacySize == stride && currentSize != stride)
 }
 
+// WithNormalizedFormats resolves the older vertex format numbering against the buffer stride.
+func (layout MeshLayout) WithNormalizedFormats() MeshLayout {
+	if usesLegacyMeshLayoutFormats(layout) {
+		for i := range layout.Items[:layout.NumItems] {
+			layout.Items[i].Format, _ = legacyMeshLayoutFormat(layout.Items[i].Format)
+		}
+	}
+	return layout
+}
+
 func loadMesh(gpuR io.ReadSeeker, info MeshInfo, layout MeshLayout) (Mesh, error) {
 	var mesh Mesh
 	// Some groups share a vertex range and underreport its size. The indices
@@ -713,11 +723,7 @@ func loadMesh(gpuR io.ReadSeeker, info MeshInfo, layout MeshLayout) (Mesh, error
 			}
 		}
 	}
-	if usesLegacyMeshLayoutFormats(layout) {
-		for i := range layout.Items[:layout.NumItems] {
-			layout.Items[i].Format, _ = legacyMeshLayoutFormat(layout.Items[i].Format)
-		}
-	}
+	layout = layout.WithNormalizedFormats()
 	var uvCoordLayers uint32 = 1
 	var boneIdxLayers uint32 = 1
 	var colorLayers uint32 = 1

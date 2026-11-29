@@ -50,6 +50,15 @@ const (
 	UnitGallerySortRemoved
 )
 
+type UnitGalleryVersionFilter int
+
+const (
+	UnitGalleryVersionAll UnitGalleryVersionFilter = iota
+	UnitGalleryVersionNew
+	UnitGalleryVersionChanged
+	UnitGalleryVersionOld
+)
+
 type unitGalleryThumbnail struct {
 	textureID uint32
 	texture   imgui.TextureRef
@@ -61,6 +70,9 @@ type UnitGallery struct {
 	removedRenderer         *UnitPreviewState
 	getResource             GetResourceFunc
 	removedGetResource      GetResourceFunc
+	comparedRenderer        *UnitPreviewState
+	comparedGetResource     GetResourceFunc
+	comparedCacheDir        string
 	removedUnitCacheDir     string
 	captureRendererOverride *UnitPreviewState
 	thinhashes              map[stingray.ThinHash]string
@@ -72,6 +84,7 @@ type UnitGallery struct {
 	unitPreviewAngle        UnitCamera
 	levelPreviewAngle       UnitCamera
 	assetGradingKey         string
+	entityInfo              *entity.Entity
 	hideLevelGround         bool
 	diskChecked             map[stingray.FileID]bool
 	forceCapture            map[stingray.FileID]struct{}
@@ -79,11 +92,13 @@ type UnitGallery struct {
 
 	query                 string
 	sortBy                UnitGallerySort
+	versionFilter         UnitGalleryVersionFilter
 	descending            bool
 	filtered              []stingray.FileID
 	filterKey             string
 	filterLen             int
 	filterSort            UnitGallerySort
+	filterVersion         UnitGalleryVersionFilter
 	filterDesc            bool
 	filterHasAnimations   bool
 	filterAnimationsReady bool
@@ -97,6 +112,7 @@ type UnitGallery struct {
 	addedUnits            map[stingray.FileID]struct{}
 	changedUnits          map[stingray.FileID]struct{}
 	removedUnits          map[stingray.FileID]struct{}
+	removedFromPrimary    bool
 
 	frame                    uint64
 	thumbnails               map[stingray.FileID]*unitGalleryThumbnail
@@ -242,12 +258,57 @@ func (g *UnitGallery) ConfigureLevelGrid(cacheDir string) error {
 	return nil
 }
 
+// ConfigurePrefabGrid enables persistent thumbnails for standalone prefab
+// resources shown alongside levels. Prefabs use their own cache directory so
+// their hashes cannot collide with unit thumbnail filenames.
+func (g *UnitGallery) ConfigurePrefabGrid(cacheDir string) error {
+	g.itemType = stingray.Sum("prefab")
+	g.collectionName = "prefabs"
+	g.unitCacheDir = cacheDir
+	g.unitPreviewAngle = DefaultUnitCamera()
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return fmt.Errorf("creating prefab thumbnail cache: %w", err)
+	}
+	anglePath := filepath.Join(cacheDir, "preview-angle.json")
+	if data, err := os.ReadFile(anglePath); err == nil {
+		var angle [2]float32
+		if json.Unmarshal(data, &angle) == nil {
+			g.unitPreviewAngle.Rotation = angle
+		}
+	}
+	return nil
+}
+
 // SetEntityInfo gives level captures the same biome color-grading entity used
 // by the full Preview renderer.
 func (g *UnitGallery) SetEntityInfo(entityInfo *entity.Entity) {
+	g.entityInfo = entityInfo
 	if g.renderer != nil {
 		g.renderer.SetEntityInfo(entityInfo)
 	}
+}
+
+// RefreshTerrainMaterials updates the scene renderer and invalidates cached
+// captures because terrain albedos depend on the selected planet and zone.
+func (g *UnitGallery) RefreshTerrainMaterials() {
+	if g == nil || g.renderer == nil {
+		return
+	}
+	g.renderer.RefreshTerrainMaterialBindings()
+	if g.capturing != (stingray.FileID{}) {
+		g.finishCapture()
+	}
+	for _, thumbnail := range g.thumbnails {
+		gl.DeleteTextures(1, &thumbnail.textureID)
+	}
+	clear(g.thumbnails)
+	clear(g.failed)
+	clear(g.diskChecked)
+	g.queue = nil
+	clear(g.queued)
+	clear(g.forceCapture)
+	g.filterKey = "\x00"
+	g.filterLen = -1
 }
 
 // SetAssetGradingKey separates cached level captures by the active planet
@@ -423,13 +484,17 @@ func (g *UnitGallery) SetUnitPreviewAngle(rotation [2]float32, ids []stingray.Fi
 	}
 	g.filterKey = "\x00"
 	g.filterLen = -1
-	if g.itemType == ArmorSetTypeHash {
+	if g.itemType == ArmorSetTypeHash || g.itemType == stingray.Sum("prefab") {
 		data, err := json.Marshal(rotation)
 		if err != nil {
 			return queued, err
 		}
-		if err := os.WriteFile(filepath.Join(g.unitCacheDir, "unit-preview-angle.json"), data, 0o644); err != nil {
-			return queued, fmt.Errorf("saving armor preview angle: %w", err)
+		anglePath := filepath.Join(g.unitCacheDir, "unit-preview-angle.json")
+		if g.itemType == stingray.Sum("prefab") {
+			anglePath = filepath.Join(g.unitCacheDir, "preview-angle.json")
+		}
+		if err := os.WriteFile(anglePath, data, 0o644); err != nil {
+			return queued, fmt.Errorf("saving %s preview angle: %w", g.collectionName, err)
 		}
 	}
 
@@ -445,6 +510,13 @@ func (g *UnitGallery) levelThumbnailPath(id stingray.FileID, angleKey string) st
 }
 
 func (g *UnitGallery) levelThumbnailPathForGround(id stingray.FileID, angleKey string, hideGround bool) string {
+	dir := g.levelCacheDir
+	if _, ok := g.addedUnits[id]; ok && g.comparedCacheDir != "" {
+		dir = filepath.Join(g.comparedCacheDir, "levels")
+	}
+	if _, ok := g.changedUnits[id]; ok && g.comparedCacheDir != "" {
+		dir = filepath.Join(g.comparedCacheDir, "levels")
+	}
 	variant := ""
 	if hideGround {
 		variant = "_noground"
@@ -453,7 +525,7 @@ func (g *UnitGallery) levelThumbnailPathForGround(id stingray.FileID, angleKey s
 	if gradingKey == "" {
 		gradingKey = "none"
 	}
-	return filepath.Join(g.levelCacheDir, fmt.Sprintf("%016x_g%s_%s%s.jpg", id.Name.Value, gradingKey, angleKey, variant))
+	return filepath.Join(dir, fmt.Sprintf("%016x_g%s_%s%s.jpg", id.Name.Value, gradingKey, angleKey, variant))
 }
 
 func (g *UnitGallery) unitThumbnailPath(id stingray.FileID) string {
@@ -462,7 +534,13 @@ func (g *UnitGallery) unitThumbnailPath(id stingray.FileID) string {
 
 func (g *UnitGallery) unitThumbnailPathForAngle(id stingray.FileID, angleKey string) string {
 	dir := g.unitCacheDir
-	if _, removed := g.removedUnits[id]; removed {
+	if _, ok := g.addedUnits[id]; ok && g.comparedCacheDir != "" {
+		dir = g.comparedCacheDir
+	}
+	if _, ok := g.changedUnits[id]; ok && g.comparedCacheDir != "" {
+		dir = g.comparedCacheDir
+	}
+	if _, removed := g.removedUnits[id]; removed && !g.removedFromPrimary {
 		if g.removedUnitCacheDir != "" {
 			dir = g.removedUnitCacheDir
 		} else {
@@ -471,6 +549,8 @@ func (g *UnitGallery) unitThumbnailPathForAngle(id stingray.FileID, angleKey str
 	}
 	if g.itemType == ArmorSetTypeHash {
 		dir = filepath.Join(dir, "armor-capes-v5")
+	} else if g.itemType == stingray.Sum("prefab") {
+		dir = filepath.Join(dir, "prefabs")
 	}
 	filename := fmt.Sprintf("%016x.jpg", id.Name.Value)
 	// Preserve existing cache filenames for the default angle.
@@ -481,7 +561,7 @@ func (g *UnitGallery) unitThumbnailPathForAngle(id stingray.FileID, angleKey str
 }
 
 func (g *UnitGallery) loadUnitThumbnail(id stingray.FileID) bool {
-	if g.unitCacheDir == "" || (id.Type != stingray.Sum("unit") && id.Type != ArmorSetTypeHash) || g.diskChecked[id] {
+	if g.unitCacheDir == "" || (id.Type != stingray.Sum("unit") && id.Type != stingray.Sum("prefab") && id.Type != ArmorSetTypeHash) || g.diskChecked[id] {
 		return false
 	}
 	g.diskChecked[id] = true
@@ -521,7 +601,7 @@ func (g *UnitGallery) loadUnitThumbnail(id stingray.FileID) bool {
 }
 
 func (g *UnitGallery) saveUnitThumbnail(id stingray.FileID, pixels []byte) error {
-	if g.unitCacheDir == "" || (id.Type != stingray.Sum("unit") && id.Type != ArmorSetTypeHash) {
+	if g.unitCacheDir == "" || (id.Type != stingray.Sum("unit") && id.Type != stingray.Sum("prefab") && id.Type != ArmorSetTypeHash) {
 		return nil
 	}
 	if len(pixels) < unitGalleryCaptureSize*unitGalleryCaptureSize*4 {
@@ -658,6 +738,9 @@ func (g *UnitGallery) Delete() {
 	if g.removedRenderer != nil {
 		g.removedRenderer.Delete()
 	}
+	if g.comparedRenderer != nil {
+		g.comparedRenderer.Delete()
+	}
 }
 
 func (g *UnitGallery) SetRemovedSource(source *UnitGallery) {
@@ -678,6 +761,42 @@ func (g *UnitGallery) SetRemovedSource(source *UnitGallery) {
 	// loaded. Clear those failures and disk-cache probes now that old assets are
 	// available, so visible removed cards can load cached JPEGs or capture anew.
 	for id := range g.removedUnits {
+		g.invalidateThumbnail(id)
+	}
+	g.filterKey = "\x00"
+}
+
+func (g *UnitGallery) SetComparedSource(source *UnitGallery) {
+	if source == nil || source.renderer == nil {
+		return
+	}
+	if g.comparedRenderer != nil {
+		g.comparedRenderer.Delete()
+	}
+	g.comparedRenderer = source.renderer
+	g.comparedGetResource = source.getResource
+	g.comparedCacheDir = filepath.Join(g.unitCacheDir, "compared")
+	source.renderer = nil
+	for id := range g.addedUnits {
+		g.invalidateThumbnail(id)
+	}
+	for id := range g.changedUnits {
+		g.invalidateThumbnail(id)
+	}
+	g.filterKey = "\x00"
+}
+
+func (g *UnitGallery) ClearComparedSource() {
+	if g.comparedRenderer != nil {
+		g.comparedRenderer.Delete()
+		g.comparedRenderer = nil
+	}
+	g.comparedGetResource = nil
+	g.comparedCacheDir = ""
+	for id := range g.addedUnits {
+		g.invalidateThumbnail(id)
+	}
+	for id := range g.changedUnits {
 		g.invalidateThumbnail(id)
 	}
 	g.filterKey = "\x00"
@@ -720,11 +839,23 @@ func (g *UnitGallery) activeCaptureRenderer() *UnitPreviewState {
 	if g.captureRendererOverride != nil {
 		return g.captureRendererOverride
 	}
+	if _, added := g.addedUnits[g.capturing]; added && g.comparedRenderer != nil {
+		return g.comparedRenderer
+	}
+	if _, changed := g.changedUnits[g.capturing]; changed && g.comparedRenderer != nil {
+		return g.comparedRenderer
+	}
 	return g.renderer
 }
 
 func (g *UnitGallery) resourceFor(id stingray.FileID) GetResourceFunc {
-	if _, removed := g.removedUnits[id]; removed && g.removedGetResource != nil {
+	if _, added := g.addedUnits[id]; added && g.comparedGetResource != nil {
+		return g.comparedGetResource
+	}
+	if _, changed := g.changedUnits[id]; changed && g.comparedGetResource != nil {
+		return g.comparedGetResource
+	}
+	if _, removed := g.removedUnits[id]; removed && !g.removedFromPrimary && g.removedGetResource != nil {
 		return g.removedGetResource
 	}
 	return g.getResource
@@ -793,9 +924,76 @@ func (g *UnitGallery) SetVersionChanges(added, changed, removed map[stingray.Fil
 	}
 	g.filterKey = "\x00"
 	g.filterLen = -1
-	if len(added) == 0 && len(changed) == 0 && len(removed) == 0 && g.sortBy >= UnitGallerySortNew {
-		g.sortBy = UnitGallerySortName
+	g.filterKey = "\x00"
+}
+
+func (g *UnitGallery) sortToolbarMetrics(startX, width float32) (searchWidth, sliderWidth, sortDropdownWidth, directionWidth, sortComboX float32) {
+	style := imgui.CurrentStyle()
+	searchWidth = min(imutils.S(215), max(imutils.S(100), width-imutils.S(700)))
+	sliderWidth = imutils.S(210)
+	sortDropdownWidth = imutils.S(265)
+	directionWidth = imutils.S(125)
+	sliderItemWidth := sliderWidth + style.ItemInnerSpacing().X + imgui.CalcTextSize("Grid scale").X
+	sortComboX = startX + searchWidth + sliderItemWidth + directionWidth + 3*style.ItemSpacing().X
+	return
+}
+
+// SortDropdownX returns the left edge of the regular sort combo so the compare
+// combo can be aligned above it in a parent toolbar.
+func (g *UnitGallery) SortDropdownX(startX, width float32) float32 {
+	_, _, _, _, sortComboX := g.sortToolbarMetrics(startX, width)
+	return sortComboX
+}
+
+// DrawCompareFilterAt draws the New/Changed/Old selector with its combo box
+// aligned to the regular sort combo in DrawGrid.
+func (g *UnitGallery) DrawCompareFilterAt(sortComboX float32) {
+	if g.itemType != ArmorSetTypeHash && g.itemType != stingray.Sum("unit") && g.itemType != stingray.Sum("level") {
+		return
 	}
+	available := g.addedUnits != nil || g.changedUnits != nil || g.removedUnits != nil
+	style := imgui.CurrentStyle()
+	labelWidth := imgui.CalcTextSize("Compare by").X
+	imgui.SetCursorPosX(sortComboX - style.ItemSpacing().X - labelWidth)
+	imgui.TextUnformatted("Compare by")
+	imgui.SameLine()
+	imgui.SetNextItemWidth(imutils.S(265))
+	choices := []UnitGalleryVersionFilter{UnitGalleryVersionAll, UnitGalleryVersionNew, UnitGalleryVersionChanged, UnitGalleryVersionOld}
+	imgui.BeginDisabledV(!available)
+	imutils.ComboChoiceAny("##UnitGalleryVersionFilter", &g.versionFilter, choices,
+		func(a, b UnitGalleryVersionFilter) bool { return a == b }, unitGalleryVersionName)
+	imgui.EndDisabled()
+	if !available {
+		imgui.SetItemTooltip("Run Compare → Scan older build to enable New, Changed, and Old filters")
+	}
+}
+
+// SetRemovedItemsInPrimary marks removed comparison items as resources that
+// still exist in the gallery's primary data source. This is used when the
+// selected build is the older comparison baseline and the compared build is
+// newer: removed IDs are absent from the newer build, but remain previewable
+// from the selected build.
+func (g *UnitGallery) SetRemovedItemsInPrimary(available bool) {
+	if g.removedFromPrimary == available {
+		return
+	}
+	g.removedFromPrimary = available
+	for id := range g.removedUnits {
+		g.invalidateThumbnail(id)
+	}
+}
+
+// UsesComparedBuild reports whether the selected comparison filter points at
+// the newer resource for this item (added items and the newer side of changes).
+func (g *UnitGallery) UsesComparedBuild(id stingray.FileID) bool {
+	if g.versionFilter != UnitGalleryVersionNew && g.versionFilter != UnitGalleryVersionChanged {
+		return false
+	}
+	if _, ok := g.addedUnits[id]; ok {
+		return true
+	}
+	_, ok := g.changedUnits[id]
+	return ok
 }
 
 func (g *UnitGallery) invalidateThumbnail(id stingray.FileID) {
@@ -837,23 +1035,38 @@ func (g *UnitGallery) DrawGrid(
 	}
 
 	width := imgui.ContentRegionAvail().X
-	searchWidth := max(imutils.S(100), width-imutils.S(520))
+	toolbarStartX := imgui.CursorPosX()
+	searchWidth, sliderWidth, sortDropdownWidth, directionButtonWidth, sortComboX := g.sortToolbarMetrics(toolbarStartX, width)
+	// The query, scale, direction and normal sort share one row. Armor kits
+	// draw their compare selector inside the gallery; Levels and Units draw it
+	// beside their preview-angle controls in the parent toolbar.
+	showCompareFilter := g.itemType == ArmorSetTypeHash
+	if showCompareFilter {
+		g.DrawCompareFilterAt(sortComboX)
+		imgui.NewLine()
+	}
 	imgui.SetNextItemWidth(searchWidth)
 	imgui.InputTextWithHint("##UnitGallerySearch", fnt.I.Search+" Filter "+g.collectionName+"...", &g.query, 0, nil)
 	g.searchActive = imgui.IsItemActive()
 	imgui.SetItemTooltip("Filter the " + g.collectionName + " grid by name or hash")
 	imgui.SameLine()
-	imgui.SetNextItemWidth(imutils.S(140))
+	imgui.SetNextItemWidth(sliderWidth)
 	imgui.SliderFloat("Grid scale", &g.gridScale, 0.5, 1.5)
 	imgui.SameLine()
-	imgui.SetNextItemWidth(imutils.S(180))
+	direction := "Ascending"
+	if g.descending {
+		direction = "Descending"
+	}
+	if imgui.ButtonV(fnt.I.Sort+" "+direction, imgui.NewVec2(directionButtonWidth, 0)) {
+		g.descending = !g.descending
+	}
+	imgui.SetItemTooltip("Reverse the current sort order")
+	imgui.SameLine()
 	sortControlX := imgui.CursorPosX()
+	imgui.SetNextItemWidth(sortDropdownWidth)
 	choices := []UnitGallerySort{UnitGallerySortName, UnitGallerySortModelScale, UnitGallerySortFileSize}
 	if g.itemType == stingray.Sum("unit") {
 		choices = []UnitGallerySort{UnitGallerySortName, UnitGallerySortTriangles, UnitGallerySortModelScale, UnitGallerySortFileSize}
-	}
-	if g.itemType == ArmorSetTypeHash || ((g.itemType == stingray.Sum("unit") || g.itemType == stingray.Sum("level")) && g.addedUnits != nil) {
-		choices = append(choices, UnitGallerySortNew, UnitGallerySortChanged, UnitGallerySortRemoved)
 	}
 	if imutils.ComboChoiceAny(
 		"Sort by",
@@ -864,15 +1077,6 @@ func (g *UnitGallery) DrawGrid(
 	) {
 		g.descending = g.sortBy != UnitGallerySortName
 	}
-	imgui.SameLine()
-	direction := "Ascending"
-	if g.descending {
-		direction = "Descending"
-	}
-	if imgui.Button(fnt.I.Sort + " " + direction) {
-		g.descending = !g.descending
-	}
-	imgui.SetItemTooltip("Reverse the current sort order")
 	if g.itemType == stingray.Sum("unit") {
 		imgui.SetCursorPosX(sortControlX)
 		if imgui.Checkbox("Has animations", &g.hasAnimationsOnly) {
@@ -907,7 +1111,7 @@ func (g *UnitGallery) DrawGrid(
 			imgui.TextDisabled("Units will appear here when the scan finishes.")
 			return stingray.FileID{}, false
 		}
-		if g.itemType == ArmorSetTypeHash && g.sortBy >= UnitGallerySortNew {
+		if g.itemType == ArmorSetTypeHash && g.versionFilter != UnitGalleryVersionAll {
 			switch {
 			case g.addedUnits == nil && g.changedUnits == nil && g.removedUnits == nil:
 				imgui.TextUnformatted("Run Compare → Scan older build to populate the armor change filters.")
@@ -1122,7 +1326,12 @@ func (g *UnitGallery) startNextCapture() {
 		removed := false
 		_, removed = g.removedUnits[id]
 		g.captureRendererOverride = g.renderer
-		if removed && g.removedRenderer != nil {
+		_, isAdded := g.addedUnits[id]
+		_, isChanged := g.changedUnits[id]
+		if (isAdded || isChanged) && g.comparedRenderer != nil {
+			g.captureRendererOverride = g.comparedRenderer
+		}
+		if removed && !g.removedFromPrimary && g.removedRenderer != nil {
 			g.captureRendererOverride = g.removedRenderer
 		}
 		renderer := g.activeCaptureRenderer()
@@ -1148,7 +1357,7 @@ func (g *UnitGallery) startNextCapture() {
 			continue
 		}
 		var gpuData []byte
-		if g.itemType != stingray.Sum("level") && g.itemType != ArmorSetTypeHash {
+		if g.itemType != stingray.Sum("level") && g.itemType != stingray.Sum("prefab") && g.itemType != ArmorSetTypeHash {
 			gpuData, exists, err = getResource(id, stingray.DataGPU)
 			if err != nil {
 				g.failed[id] = err.Error()
@@ -1194,6 +1403,8 @@ func (g *UnitGallery) startNextCapture() {
 			}
 		} else if g.itemType == stingray.Sum("level") {
 			loadErr = renderer.LoadLevel(id.Name, mainData)
+		} else if g.itemType == stingray.Sum("prefab") {
+			loadErr = renderer.LoadPrefab(id.Name, mainData, g.entityInfo)
 		} else {
 			loadErr = renderer.LoadUnit(id.Name, mainData, gpuData)
 		}
@@ -1394,7 +1605,7 @@ func (g *UnitGallery) drawCard(
 	imgui.PushIDStr(id.Name.String() + id.Type.String())
 	defer imgui.PopID()
 	_, removed := g.removedUnits[id]
-	removedRenderable := removed && g.removedRenderer != nil && g.removedGetResource != nil
+	removedRenderable := removed && (g.removedFromPrimary || (g.removedRenderer != nil && g.removedGetResource != nil))
 	if !removed || removedRenderable {
 		g.wanted[id] = struct{}{}
 	}
@@ -1413,7 +1624,7 @@ func (g *UnitGallery) drawCard(
 	if _, loaded := g.thumbnails[id]; !loaded && failure == "" {
 		if g.itemType == stingray.Sum("level") {
 			g.loadLevelThumbnail(id)
-		} else if g.itemType == stingray.Sum("unit") || g.itemType == ArmorSetTypeHash {
+		} else if g.itemType == stingray.Sum("unit") || g.itemType == stingray.Sum("prefab") || g.itemType == ArmorSetTypeHash {
 			g.loadUnitThumbnail(id)
 		}
 	}
@@ -1449,12 +1660,14 @@ func (g *UnitGallery) drawCard(
 	label := truncateGalleryLabel(name, width, imgui.FontSize())
 	labelPos := imgui.NewVec2(pos.X+imutils.S(6), imageMax.Y+imutils.S(5))
 	dl.AddTextVec2(labelPos, imgui.ColorU32Col(imgui.ColText), label)
-	if removed {
+	if removed && g.versionFilter != UnitGalleryVersionOld {
 		dl.AddTextVec2(labelPos.Add(imutils.SVec2(0, 15)), imgui.ColorU32Col(imgui.ColTextDisabled), "Removed from current build")
 	} else if g.itemType == ArmorSetTypeHash {
 		dl.AddTextVec2(labelPos.Add(imutils.SVec2(0, 15)), imgui.ColorU32Col(imgui.ColTextDisabled), "Armor or cape")
 	} else if g.itemType == stingray.Sum("level") {
 		dl.AddTextVec2(labelPos.Add(imutils.SVec2(0, 15)), imgui.ColorU32Col(imgui.ColTextDisabled), fmt.Sprintf("%s scene units · %s", formatGalleryExtent(stats.ModelExtent), formatGallerySize(stats.FileSize)))
+	} else if g.itemType == stingray.Sum("prefab") {
+		dl.AddTextVec2(labelPos.Add(imutils.SVec2(0, 15)), imgui.ColorU32Col(imgui.ColTextDisabled), fmt.Sprintf("prefab · %s scene units · %s", formatGalleryExtent(stats.ModelExtent), formatGallerySize(stats.FileSize)))
 	} else {
 		metric := fmt.Sprintf("%s tris HQ / %s all", compactCount(stats.TriangleCount), compactCount(stats.AllLODTriangles))
 		dl.AddTextVec2(labelPos.Add(imutils.SVec2(0, 15)), imgui.ColorU32Col(imgui.ColTextDisabled), metric)
@@ -1477,6 +1690,8 @@ func (g *UnitGallery) drawCard(
 		}
 		if g.itemType == stingray.Sum("level") {
 			tooltip = fmt.Sprintf("%s\nLevel resource hash: %s\nThe displayed name may be inferred from scene contents.\nLargest visible scene dimension: %s scene units\n%v level resource bytes", name, id.Name, formatGalleryExtent(stats.ModelExtent), stats.FileSize)
+		} else if g.itemType == stingray.Sum("prefab") {
+			tooltip = fmt.Sprintf("%s\nPrefab resource hash: %s\nLargest visible scene dimension: %s scene units\n%v prefab resource bytes", name, id.Name, formatGalleryExtent(stats.ModelExtent), stats.FileSize)
 		} else if g.itemType == ArmorSetTypeHash {
 			tooltip = fmt.Sprintf("%s\nClick to assemble this armor set in Preview", name)
 		}
@@ -1543,7 +1758,7 @@ func (g *UnitGallery) updateFiltered(
 	nameFor func(stingray.FileID) string,
 	statsFor func(stingray.FileID) UnitGalleryStats,
 ) {
-	if g.filterKey == g.query && g.filterLen == len(ids) && g.filterSort == g.sortBy && g.filterDesc == g.descending &&
+	if g.filterKey == g.query && g.filterLen == len(ids) && g.filterSort == g.sortBy && g.filterVersion == g.versionFilter && g.filterDesc == g.descending &&
 		g.filterHasAnimations == g.hasAnimationsOnly && g.filterAnimationsReady == g.animationScanDone {
 		return
 	}
@@ -1560,7 +1775,22 @@ func (g *UnitGallery) updateFiltered(
 
 	query := strings.ToLower(strings.TrimSpace(g.query))
 	g.filtered = make([]stingray.FileID, 0, len(ids))
-	for _, id := range ids {
+	candidates := append([]stingray.FileID(nil), ids...)
+	if g.versionFilter == UnitGalleryVersionNew {
+		for id := range g.addedUnits {
+			candidates = append(candidates, id)
+		}
+	} else if g.versionFilter == UnitGalleryVersionChanged {
+		for id := range g.changedUnits {
+			candidates = append(candidates, id)
+		}
+	}
+	seen := make(map[stingray.FileID]struct{}, len(candidates))
+	for _, id := range candidates {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
 		if g.hasAnimationsOnly {
 			if _, hasAnimations := g.animatedUnits[id]; !hasAnimations {
 				continue
@@ -1569,23 +1799,20 @@ func (g *UnitGallery) updateFiltered(
 		_, isAdded := g.addedUnits[id]
 		_, isChanged := g.changedUnits[id]
 		_, isRemoved := g.removedUnits[id]
-		switch g.sortBy {
-		case UnitGallerySortNew:
+		switch g.versionFilter {
+		case UnitGalleryVersionNew:
 			if !isAdded {
 				continue
 			}
-		case UnitGallerySortRemoved:
+		case UnitGalleryVersionOld:
 			if !isRemoved {
 				continue
 			}
-		case UnitGallerySortChanged:
+		case UnitGalleryVersionChanged:
 			if !isChanged {
 				continue
 			}
 		default:
-			if isRemoved {
-				continue
-			}
 		}
 		name := nameFor(id)
 		if query != "" && !strings.Contains(strings.ToLower(name), query) && !strings.Contains(strings.ToLower(id.Name.String()), query) {
@@ -1623,9 +1850,23 @@ func (g *UnitGallery) updateFiltered(
 	g.filterKey = g.query
 	g.filterLen = len(ids)
 	g.filterSort = g.sortBy
+	g.filterVersion = g.versionFilter
 	g.filterDesc = g.descending
 	g.filterHasAnimations = g.hasAnimationsOnly
 	g.filterAnimationsReady = g.animationScanDone
+}
+
+func unitGalleryVersionName(filter UnitGalleryVersionFilter) string {
+	switch filter {
+	case UnitGalleryVersionNew:
+		return "New"
+	case UnitGalleryVersionChanged:
+		return "Changed"
+	case UnitGalleryVersionOld:
+		return "Old"
+	default:
+		return "All"
+	}
 }
 
 func unitGallerySortName(sortBy UnitGallerySort) string {

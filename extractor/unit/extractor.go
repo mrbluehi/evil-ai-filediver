@@ -100,6 +100,12 @@ func AddSkeleton(ctx *extractor.Context, doc *gltf.Document, unitInfo *unit.Info
 	}
 
 	skeletonId := unitInfo.Bones[2].NameHash.Value
+	if namespace := ctx.SkeletonNamespace(); namespace != 0 {
+		// A mounted model needs its own bone nodes in the glTF scene. Without a
+		// separate namespace, AddSkeleton would reuse the host unit's rig and
+		// place the mounted meshes at the scene origin instead of at the mount.
+		skeletonId = namespace
+	}
 	if ctx.RootFileID().Type == stingray.Sum("prefab") || ctx.RootFileID().Type == stingray.Sum("level") {
 		// Only copy skeletons of other matching units in the prefab/level
 		skeletonId = ctx.FileID().Name.Thin().Value
@@ -163,7 +169,13 @@ func AddSkeleton(ctx *extractor.Context, doc *gltf.Document, unitInfo *unit.Info
 			extras = make(map[string]any)
 		}
 		otherIdAny, contains := extras["skeletonId"]
-		if otherId, ok := otherIdAny.(uint32); doc.Skins[skin].Name == ctx.FileID().Name.String() || (contains && ok && skeletonId == otherId) {
+		otherID, hasSkeletonID := otherIdAny.(uint32)
+		// Mounted instances of the same unit need separate skeleton roots. The
+		// name match is useful for repeated units in levels, but would otherwise
+		// make a second copy of a mounted turret reuse the first copy's root and
+		// scene attachment. A non-zero namespace marks an explicit instance.
+		sameFileWithoutInstanceNamespace := ctx.SkeletonNamespace() == 0 && doc.Skins[skin].Name == ctx.FileID().Name.String()
+		if sameFileWithoutInstanceNamespace || (contains && hasSkeletonID && skeletonId == otherID) {
 			skeleton = doc.Skins[skin].Skeleton
 			break
 		}
@@ -935,7 +947,23 @@ func addTerrainProjectors(ctx *extractor.Context, doc *gltf.Document, imgOpts *e
 	return noiseMap, result, nil
 }
 
+func planetTerrainMaterialID(ctx *extractor.Context, fallback stingray.FileID) stingray.FileID {
+	planet := ctx.GetPlanet()
+	environment, ok := ctx.EnvironmentMap()[planet.PlanetType]
+	if !ok || environment.TerrainMaterialPath.Value == 0 {
+		return ctx.OverrideAsset(fallback)
+	}
+
+	planetMaterial := ctx.OverrideAsset(stingray.NewFileID(environment.TerrainMaterialPath, stingray.Sum("material")))
+	if ctx.Exists(planetMaterial, stingray.DataMain) {
+		return planetMaterial
+	}
+	ctx.Warnf("Planet terrain material %v is unavailable; using the ground patch's material %v", ctx.LookupHash(planetMaterial.Name), ctx.LookupHash(fallback.Name))
+	return ctx.OverrideAsset(fallback)
+}
+
 func AddTerrainMaterial(ctx *extractor.Context, doc *gltf.Document, imgOpts *extr_material.ImageOptions, terrainMaterialID stingray.FileID) *uint32 {
+	terrainMaterialID = planetTerrainMaterialID(ctx, terrainMaterialID)
 	zone, err := getZoneFromRegion(ctx)
 	if err != nil {
 		var err2 error
@@ -1023,7 +1051,7 @@ func AddTerrainMaterial(ctx *extractor.Context, doc *gltf.Document, imgOpts *ext
 func AddTerrain(ctx *extractor.Context, doc *gltf.Document, unitInfo *unit.Info, meshNodes *[]uint32) []uint32 {
 	terrainNodes := make([]uint32, 0)
 	var matIdx *uint32
-	terrainMaterialID := stingray.NewFileID(ctx.FileID().Name, stingray.Sum("material"))
+	terrainMaterialID := planetTerrainMaterialID(ctx, stingray.NewFileID(ctx.FileID().Name, stingray.Sum("material")))
 	if ctx.Exists(terrainMaterialID, stingray.DataMain) {
 		opts, err := extr_material.GetImageOpts(ctx)
 		if err != nil {
@@ -1066,6 +1094,18 @@ func GetUnitExtrasID(fileId stingray.FileID) string {
 }
 
 func ConvertOpts(ctx *extractor.Context, imgOpts *extr_material.ImageOptions, gltfDoc *gltf.Document) error {
+	return convertOpts(ctx, imgOpts, gltfDoc, nil, nil, 0, "")
+}
+
+func convertOpts(
+	ctx *extractor.Context,
+	imgOpts *extr_material.ImageOptions,
+	gltfDoc *gltf.Document,
+	mountState *mountExportState,
+	mountEntityPaths []stingray.Hash,
+	mountDepth int,
+	mountRoute string,
+) error {
 	fMain, err := ctx.Open(ctx.FileID(), stingray.DataMain)
 	if err != nil {
 		return err
@@ -1181,6 +1221,9 @@ func ConvertOpts(ctx *extractor.Context, imgOpts *extr_material.ImageOptions, gl
 			return err
 		} else if err != nil {
 			for i := range unitInfo.MeshInfos {
+				if i < len(unitInfo.GroupBones) && !ctx.VisibleModelMesh(unitInfo.GroupBones[i]) {
+					continue
+				}
 				// Post process data:
 				//   * Reorient in gltf space and align position with group matrix
 				//   * Remap raw joints using skeleton maps
@@ -1214,11 +1257,28 @@ func ConvertOpts(ctx *extractor.Context, imgOpts *extr_material.ImageOptions, gl
 		}
 	}
 
-	if len(unitInfo.TerrainInfos) > 0 {
+	if len(unitInfo.TerrainInfos) > 0 && ctx.VisibleModelNamedMesh("terrain") {
 		doc.Nodes[*parent].Children = append(doc.Nodes[*parent].Children, AddTerrain(ctx, doc, unitInfo, &meshNodes)...)
 	}
 
 	AddPrefabMetadata(ctx, doc, parent, skin, meshNodes, armorSetName)
+
+	if cfg.Model.IncludeMountedModels && ctx.RootFileID().Type == stingray.Sum("unit") {
+		if mountState == nil {
+			mountState, err = newMountExportState()
+			if err != nil {
+				ctx.Warnf("Could not read mounted-model metadata: %v", err)
+				mountState = nil
+			} else {
+				mountState.ancestry[ctx.RootFileID().Name] = true
+				mountEntityPaths = mountState.entitiesForUnit(ctx.RootFileID().Name)
+				mountRoute = ctx.RootFileID().Name.String()
+			}
+		}
+		if mountState != nil {
+			exportMountedModels(ctx, doc, imgOpts, parent, unitInfo, mountState, mountEntityPaths, mountDepth, mountRoute)
+		}
+	}
 
 	if gltfDoc == nil {
 		err := extractor.SaveDocument(ctx, doc, "unit", cfg.Model.Format)

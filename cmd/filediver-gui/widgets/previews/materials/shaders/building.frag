@@ -234,7 +234,9 @@ void main() {
 
     // Get the object location and use it to select a base color for each material
     vec2 lut_uvs = vec2((instanceModel[3].x + instanceModel[3].z + fd_world_offset.x + fd_world_offset.z) / 150.0, float(material) / 8.0);
-    vec4 base_color = textureLod(texture_lut, lut_uvs, 0.0);
+    // texelFetch: Detail_Data can be this same texture object with linear filtering, which would blend LUT rows.
+    ivec2 lut_size = textureSize(texture_lut, 0);
+    vec4 base_color = texelFetch(texture_lut, ivec2(int(fract(lut_uvs.x) * lut_size.x), int(material) * lut_size.y / 8), 0);
     float surface_layer = roundEven(surface) - 1.0;
 
     vec2 triplanar_uvs = getTriplanarUVs() * tile_multiplier;
@@ -293,7 +295,7 @@ void main() {
     if (fd_decals_enabled != 0.0) {
         decal_sample = texture(decal_sheet, decal_uvs);
         float temp = clamp(floor(decal_uvs.x + 1.0), 0.0, 1.0);
-        temp = temp - clamp(fragUV0.x, 0.0, 1.0);
+        temp = temp - clamp(floor(decal_uvs.x), 0.0, 1.0); // the game shows a decal only where 0 <= u < 1
         decal_wear_roughness = decal_wear * max(roughness * 2.0 - 1.0, 0.0);
         decal_wear_roughness = clamp(decal_sample.w * temp - decal_wear_roughness, 0.0, 1.0);
         float inv_decal_wear_roughness = 1.0 - decal_wear_roughness;

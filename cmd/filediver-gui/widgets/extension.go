@@ -18,23 +18,53 @@ import (
 )
 
 var extensionDownloadAndInstallTask tasks.TaskFunc = tasks.Pipeline(
-	"outDir->prep.dir",
+	"outDir->prep.dir", "url->prep.url", "validateURL->prep.validateURL",
 	"Preparing##prep##0.1", func(ctx context.Context, params map[string]any, onProgress func(prog float64), onStatus func(string)) (map[string]any, error) {
-		return nil, os.MkdirAll(params["dir"].(string), os.ModePerm)
+		if validateURL, ok := params["validateURL"].(func(string) error); ok && validateURL != nil {
+			urlStr, _ := params["url"].(string)
+			if err := validateURL(urlStr); err != nil {
+				return nil, err
+			}
+		}
+		outDir := params["dir"].(string)
+		stagingDir := outDir + ".staging"
+		_ = os.RemoveAll(stagingDir)
+		if err := os.MkdirAll(outDir, os.ModePerm); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(stagingDir, os.ModePerm); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"stagingDir": stagingDir,
+		}, nil
 	},
 	"temp->dl.dest", "url->dl.url", true, "->dl.progressStatus",
 	"##dl##100", tasks.Tasks.Download,
-	"temp->ex.path", "outDir->ex.dest", "stripFirstDir->ex.stripFirstDir",
+	"temp->ex.path", "prep.stagingDir->ex.dest", "stripFirstDir->ex.stripFirstDir",
 	"Extracting##ex##10", tasks.Tasks.Unarchive,
-	"temp->inst.temp", "versionFile->inst.versionFile", "resolvedVersion->inst.resolvedVersion",
+	"temp->inst.temp", "outDir->inst.outDir", "prep.stagingDir->inst.stagingDir", "versionFile->inst.versionFile", "resolvedVersion->inst.resolvedVersion", "validateDir->inst.validateDir",
 	"Installing##inst##1", func(ctx context.Context, params map[string]any, onProgress func(prog float64), onStatus func(string)) (map[string]any, error) {
 		temp := params["temp"].(string)
+		outDir := params["outDir"].(string)
+		stagingDir := params["stagingDir"].(string)
 		versionFile := params["versionFile"].(string)
 		resolvedVersion := params["resolvedVersion"].(string)
-		if err := os.WriteFile(versionFile, []byte(resolvedVersion), 0666); err != nil {
+		_ = os.Remove(temp)
+		if validateDir, ok := params["validateDir"].(func(string) error); ok && validateDir != nil {
+			if err := validateDir(stagingDir); err != nil {
+				_ = os.RemoveAll(stagingDir)
+				return nil, err
+			}
+		}
+		if err := os.RemoveAll(outDir); err != nil {
+			_ = os.RemoveAll(stagingDir)
 			return nil, err
 		}
-		if err := os.Remove(temp); err != nil {
+		if err := os.Rename(stagingDir, outDir); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(versionFile, []byte(resolvedVersion), 0666); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -70,8 +100,11 @@ type Extension struct {
 	stripFirstDir bool
 	diskUsage     int // size of decompressed download on disk, 0
 	ex            *tasks.TaskExecution
+	validateURL   func(string) error
+	validateDir   func(string) error
 
 	err            error
+	validationErr  error
 	checked        bool
 	presentVersion string // "" if not downloaded
 }
@@ -84,6 +117,12 @@ func NewExtension(ctx context.Context, parentDir, name string, ghAsset github.Re
 		ghAsset:       ghAsset,
 		stripFirstDir: stripFirstDir,
 	}
+}
+
+func (ex *Extension) SetValidators(validateURL func(string) error, validateDir func(string) error) {
+	ex.validateURL = validateURL
+	ex.validateDir = validateDir
+	ex.checked = false
 }
 
 func (ex *Extension) checkPresentVersion() (string, error) {
@@ -104,6 +143,12 @@ func (ex *Extension) goDownload() {
 	if !ex.checked {
 		ex.check()
 	}
+	if ex.validateURL != nil {
+		if err := ex.validateURL(ex.ghAsset.DownloadUrl); err != nil {
+			ex.err = err
+			return
+		}
+	}
 	ex.ex = extensionDownloadAndInstallTask.Go(ex.ctx, map[string]any{
 		"temp":            filepath.Join(ex.Dir(), ex.ghAsset.Filename),
 		"url":             ex.ghAsset.DownloadUrl,
@@ -111,6 +156,8 @@ func (ex *Extension) goDownload() {
 		"stripFirstDir":   ex.stripFirstDir,
 		"versionFile":     filepath.Join(ex.parentDir, ex.name+"_version"),
 		"resolvedVersion": ex.ghAsset.ResolvedVersion,
+		"validateURL":     ex.validateURL,
+		"validateDir":     ex.validateDir,
 	})
 }
 
@@ -121,6 +168,7 @@ func (ex *Extension) check() {
 		ex.checked = true
 	}()
 
+	ex.validationErr = nil
 	presentVersion, err := ex.checkPresentVersion()
 	if err != nil {
 		ex.err = fmt.Errorf("checking current version: %w", err)
@@ -129,6 +177,9 @@ func (ex *Extension) check() {
 	ex.presentVersion = presentVersion
 
 	if ex.presentVersion != "" {
+		if ex.validateDir != nil {
+			ex.validationErr = ex.validateDir(ex.Dir())
+		}
 		du, err := diskUsage(ex.Dir())
 		if err != nil {
 			ex.err = fmt.Errorf("checking disk usage: %w", err)
@@ -147,6 +198,9 @@ func (ex *Extension) Dir() string {
 func (ex *Extension) HaveRequestedVersion() bool {
 	if !ex.checked {
 		ex.check()
+	}
+	if ex.ghAsset.ResolvedVersion == "" || ex.validationErr != nil {
+		return false
 	}
 	return ex.presentVersion == ex.ghAsset.ResolvedVersion
 }
@@ -173,12 +227,17 @@ func (ex *Extension) DrawAndUpdate(title, description string) {
 			imutils.Textcf(imgui.NewVec4(0.8, 0.8, 0.8, 1), "Not downloaded")
 		} else {
 			var prefix string
-			if ex.HaveRequestedVersion() {
+			if ex.validationErr != nil {
+				prefix = "Invalid / incompatible"
+			} else if ex.HaveRequestedVersion() {
 				prefix = "Downloaded"
 			} else {
 				prefix = "Out of date"
 			}
 			imutils.Textcf(imgui.NewVec4(0.8, 0.8, 0.8, 1), "%v (version: %v, size: %3.1f MiB)", prefix, ex.presentVersion, float32(ex.diskUsage)/mebi)
+			if ex.validationErr != nil {
+				imutils.TextError(ex.validationErr)
+			}
 		}
 		if !ex.HaveRequestedVersion() {
 			label := fnt.I.Download + " Download"

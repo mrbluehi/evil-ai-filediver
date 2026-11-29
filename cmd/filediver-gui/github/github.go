@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strings"
 )
 
-var reGHVersionedReleaseDLURL = regexp.MustCompile(`^https:\/\/github\.com\/[^\/]+\/[^\/]+\/releases\/download\/([^\/]+)\/([^\/]+)$`)
+var reGHVersionedReleaseDLURL = regexp.MustCompile(`^https:\/\/github\.com\/([^\/]+)\/([^\/]+)\/releases\/download\/([^\/]+)\/([^\/]+)$`)
 
 type Repository struct {
 	User string
@@ -38,10 +39,13 @@ func (asset ReleaseAsset) FetchInfo(version string) (info ReleaseAssetInfo, err 
 
 	versionFromURL := func(url string) (version string, ok bool) {
 		m := reGHVersionedReleaseDLURL.FindStringSubmatch(url)
-		if len(m) <= 1 {
+		if len(m) <= 3 {
 			return "", false
 		}
-		return m[1], true
+		if !strings.EqualFold(m[1], asset.User) || !strings.EqualFold(m[2], asset.Repo) {
+			return "", false
+		}
+		return m[3], true
 	}
 	if ver, ok := versionFromURL(url); ok {
 		info.ResolvedVersion = ver

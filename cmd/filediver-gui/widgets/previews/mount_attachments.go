@@ -197,7 +197,7 @@ func (pv *UnitPreviewState) loadMountedAttachments() error {
 	}
 
 	ancestry := map[stingray.Hash]bool{pv.rootHash.Name: true}
-	pv.expandMountedAttachments(index, pv.rootHash, pv.rootHash.Name, index.mountEntitiesForUnit(pv.rootHash.Name), 0, ancestry)
+	pv.expandMountedAttachments(index, pv.rootHash, pv.rootHash.Name, index.mountEntitiesForUnit(pv.rootHash.Name), 0, pv.rootHash.Name.String(), ancestry)
 	if len(pv.mountedAttachmentNodes) == 0 {
 		return fmt.Errorf("no mounted models with matching attachment bones were found for this unit")
 	}
@@ -216,6 +216,7 @@ func (pv *UnitPreviewState) expandMountedAttachments(
 	parentNode stingray.Hash,
 	entityPaths []stingray.Hash,
 	depth int,
+	route string,
 	ancestry map[stingray.Hash]bool,
 ) {
 	if depth >= maxMountedAttachmentDepth || len(pv.mountedAttachmentNodes) >= maxMountedAttachmentCount {
@@ -240,12 +241,6 @@ func (pv *UnitPreviewState) expandMountedAttachments(
 			if mount.Path.Value == 0 || mount.AttachNode.Value == 0 {
 				continue
 			}
-			mountKey := fmt.Sprintf("%016x/%08x/%08x", mount.Path.Value, mount.AttachNode.Value, mount.Name.Value)
-			if seenMounts[mountKey] {
-				continue
-			}
-			seenMounts[mountKey] = true
-
 			boneIndex := -1
 			for i, bone := range parentInfo.Bones {
 				if bone.NameHash == mount.AttachNode {
@@ -268,6 +263,11 @@ func (pv *UnitPreviewState) expandMountedAttachments(
 				pv.addMountedAttachmentWarning(fmt.Sprintf("mounted entity %s has no unit model", pv.lookupHash(mount.Path)))
 				continue
 			}
+			mountKey := fmt.Sprintf("%016x/%08x/%08x", mount.Path.Value, mount.AttachNode.Value, mount.Name.Value)
+			if seenMounts[mountKey] {
+				continue
+			}
+			seenMounts[mountKey] = true
 			childID := stingray.NewFileID(childUnit.UnitPath, UNIT)
 			if ancestry[childID.Name] {
 				pv.addMountedAttachmentWarning(fmt.Sprintf("skipped cyclic mount %s", pv.lookupHash(childID.Name)))
@@ -295,6 +295,7 @@ func (pv *UnitPreviewState) expandMountedAttachments(
 				return
 			}
 			mountNodeHash := pv.newMountedAttachmentNodeHash(parentNode, entityPath, mountIndex, mount.Path)
+			childRoute := fmt.Sprintf("%s/%016x/%d/%016x", route, entityPath.Value, mountIndex, mount.Path.Value)
 			mountName := pv.lookupThinHash(mount.Name)
 			if mount.Name.Value == 0 || mountName == mount.Name.String() {
 				mountName = pv.lookupHash(childID.Name)
@@ -307,6 +308,7 @@ func (pv *UnitPreviewState) expandMountedAttachments(
 				parent:          parentNode,
 				mountParentUnit: parentUnit,
 				mountBoneIndex:  boneIndex,
+				mountRoute:      childRoute,
 			}
 			pv.nodes[mountNodeHash] = mountNode
 			pv.mountedAttachmentNodes = append(pv.mountedAttachmentNodes, mountNodeHash)
@@ -318,7 +320,7 @@ func (pv *UnitPreviewState) expandMountedAttachments(
 			}
 
 			ancestry[childID.Name] = true
-			pv.expandMountedAttachments(index, childID, mountNodeHash, []stingray.Hash{mount.Path}, depth+1, ancestry)
+			pv.expandMountedAttachments(index, childID, mountNodeHash, []stingray.Hash{mount.Path}, depth+1, childRoute, ancestry)
 			delete(ancestry, childID.Name)
 		}
 	}

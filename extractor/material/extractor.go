@@ -924,6 +924,7 @@ var decalBaseMaterialsWithColorMap []stingray.Hash = []stingray.Hash{
 
 func AddMaterial(ctx *extractor.Context, mat *material.Material, doc *gltf.Document, imgOpts *ImageOptions, matSlot stingray.ThinHash, matName string, unitData *datalib.UnitData) (uint32, error) {
 	cfg := ctx.Config()
+	isCyTrim := mat.BaseMaterial == stingray.Sum("content/art_shared/base_shaders/cy_trim")
 
 	// Avoid duplicating material if it already is added to document
 	for i := range doc.Materials {
@@ -1394,7 +1395,13 @@ func AddMaterial(ctx *extractor.Context, mat *material.Material, doc *gltf.Docum
 				}
 			}
 		case "mra":
-			index, err := writeTexture(ctx, doc, mat.Textures[texUsage], postProcessMRA, imgOpts, "")
+			suffix := ""
+			if isCyTrim {
+				// The Blender shader needs the original channels. The generic
+				// glTF material uses a separate image with metallic in blue.
+				suffix = "_gltf_mra"
+			}
+			index, err := writeTexture(ctx, doc, mat.Textures[texUsage], postProcessMRA, imgOpts, suffix)
 			if err != nil {
 				ctx.Warnf("writeTexture: %v: %v", ctx.LookupThinHash(texUsage), err)
 				continue
@@ -1404,6 +1411,25 @@ func AddMaterial(ctx *extractor.Context, mat *material.Material, doc *gltf.Docum
 			}
 			occlusionTexture = &gltf.OcclusionTexture{
 				Index: gltf.Index(index),
+			}
+			usedTextures[texUsageStr] = index
+			if isCyTrim {
+				index, err := writeTexture(ctx, doc, mat.Textures[texUsage], nil, imgOpts, "")
+				if err != nil {
+					ctx.Warnf("writeTexture: original cy_trim mra: %v", err)
+					delete(usedTextures, texUsageStr)
+				} else {
+					usedTextures[texUsageStr] = index
+				}
+			}
+		case "albedo_wear", "albedo_color":
+			if !isCyTrim && !cfg.Unit.AllTextures {
+				continue
+			}
+			index, err := writeTexture(ctx, doc, mat.Textures[texUsage], nil, imgOpts, "")
+			if err != nil {
+				ctx.Warnf("writeTexture: %v: %v", texUsageStr, err)
+				continue
 			}
 			usedTextures[texUsageStr] = index
 		case "emissive_color":
@@ -1563,6 +1589,9 @@ func AddMaterial(ctx *extractor.Context, mat *material.Material, doc *gltf.Docum
 
 	for setting, value := range mat.Settings {
 		materialSettingsAndTextures[ctx.LookupThinHash(setting)] = value
+	}
+	if isCyTrim {
+		materialSettingsAndTextures["fd_cy_trim"] = true
 	}
 
 	if _, contains := materialSettingsAndTextures["material_lut"]; contains {

@@ -31,6 +31,7 @@ import (
 	"github.com/skratchdot/open-golang/open"
 	filediverapp "github.com/xypwn/filediver/app"
 	"github.com/xypwn/filediver/app/appconfig"
+	"github.com/xypwn/filediver/app/scriptsdist"
 	"github.com/xypwn/filediver/appicons"
 	fnt "github.com/xypwn/filediver/cmd/filediver-gui/fonts"
 	"github.com/xypwn/filediver/cmd/filediver-gui/github"
@@ -41,6 +42,7 @@ import (
 	"github.com/xypwn/filediver/config"
 	datalib "github.com/xypwn/filediver/datalibrary"
 	"github.com/xypwn/filediver/exec"
+	"github.com/xypwn/filediver/extractor"
 	"github.com/xypwn/filediver/stingray"
 	"github.com/xypwn/filediver/stingray/entity"
 	"golang.design/x/clipboard"
@@ -100,10 +102,14 @@ type guiApp struct {
 	currentPreview             *previews.AutoPreview
 	olderBuildPreview          *previews.AutoPreview
 	olderBuildDataDir          *stingray.DataDir
+	comparedUnitSource         *previews.UnitGallery
+	comparedLevelSource        *previews.UnitGallery
+	comparedGallerySourcesSet  bool
 	olderBuildArmorSets        map[stingray.Hash]datalib.ArmorSet
 	olderBuildArmorTableValid  bool
 	unitGallery                *previews.UnitGallery
 	levelGallery               *previews.UnitGallery
+	prefabGallery              *previews.UnitGallery
 	textureGallery             *previews.TextureGallery
 	olderTextureGallery        *previews.TextureGallery
 	unitVersionScan            UnitVersionScan
@@ -111,6 +117,10 @@ type guiApp struct {
 	unitIDsReady               bool
 	levelIDs                   []stingray.FileID
 	levelIDsReady              bool
+	prefabIDs                  []stingray.FileID
+	prefabIDsReady             bool
+	showLevelPrefabs           bool
+	onlyLevelPrefabs           bool
 	levelLabelData             *GameData
 	levelLabels                map[stingray.FileID]inferredLevelLabel
 	levelLabelsScheduled       map[stingray.FileID]struct{}
@@ -145,7 +155,12 @@ type guiApp struct {
 	comparisonMatchRunning     bool
 	unitComparePath            string
 	textureIDs                 []stingray.FileID
-	textureIDsReady            bool
+	textureIDsDir              *stingray.DataDir
+	textureUsage               textureUsageScan
+	comparedTextureUsage       textureUsageScan
+	textureHideNormals         bool
+	textureHideModelTextures   bool
+	textureHideParticles       bool
 	textureGridScale           float32
 	textureSort                int
 	textureDescending          bool
@@ -261,6 +276,8 @@ func newGUIApp(showErrorPopup func(error)) *guiApp {
 }
 
 func (a *guiApp) Delete() {
+	a.textureUsage.reset()
+	a.comparedTextureUsage.reset()
 	if a.armorSet.gallery != nil {
 		a.armorSet.gallery.Delete()
 		a.armorSet.gallery = nil
@@ -285,6 +302,9 @@ func (a *guiApp) Delete() {
 	}
 	if a.levelGallery != nil {
 		a.levelGallery.Delete()
+	}
+	if a.prefabGallery != nil {
+		a.prefabGallery.Delete()
 	}
 	if a.textureGallery != nil {
 		a.textureGallery.Delete()
@@ -351,8 +371,8 @@ func (a *guiApp) onInitWindow(state *imgui_wrapper.State) error {
 		}
 
 		scriptsDistAsset := github.ReleaseAsset{}
-		scriptsDistAsset.User = "mrbluehi"
-		scriptsDistAsset.Repo = "evil-ai-filediver"
+		scriptsDistAsset.User = scriptsdist.AllowedRepoUser
+		scriptsDistAsset.Repo = scriptsdist.AllowedRepoName
 		if runtime.GOOS == "windows" {
 			scriptsDistAsset.Filename = "scripts-dist-windows.zip"
 		} else {
@@ -366,10 +386,14 @@ func (a *guiApp) onInitWindow(state *imgui_wrapper.State) error {
 		scriptsDistInfo, err = scriptsDistAsset.FetchInfo(scriptsDistVersion)
 		if err != nil {
 			a.showErrorPopup(err)
+		} else if err := scriptsdist.ValidateReleaseURL(scriptsDistInfo.DownloadUrl); err != nil {
+			scriptsDistInfo = github.ReleaseAssetInfo{ReleaseAsset: scriptsDistAsset}
+			a.showErrorPopup(err)
 		}
 
 		a.ffmpegExtensionWidget = widgets.NewExtension(a.ctx, a.downloadsDir, "ffmpeg", ffmpegInfo, true)
 		a.scriptsDistExtensionWidget = widgets.NewExtension(a.ctx, a.downloadsDir, "filediver-scripts", scriptsDistInfo, true)
+		a.scriptsDistExtensionWidget.SetValidators(scriptsdist.ValidateReleaseURL, scriptsdist.ValidateScriptsDistDir)
 	}
 
 	// Delete legacy extensions
@@ -456,6 +480,30 @@ func (a *guiApp) onPreDraw(state *imgui_wrapper.State) error {
 			return fileId
 		}
 		var err error
+		var terrainCacheGameData *GameData
+		var terrainCacheKey string
+		var terrainCacheID stingray.FileID
+		var terrainCacheFound bool
+		resolveTerrainMaterial := func() (stingray.FileID, bool) {
+			gd := a.gameData
+			if gd == nil {
+				return stingray.FileID{}, false
+			}
+			planetName := a.extractorConfig.Planet.Name
+			regionName := a.extractorConfig.Planet.Region
+			subRegionName := a.extractorConfig.Planet.SubRegion
+			city := a.extractorConfig.Planet.City
+			key := strings.ToLower(strings.TrimSpace(planetName + "\x00" + regionName + "\x00" + subRegionName))
+			if city {
+				key += "\x00city"
+			}
+			if gd != terrainCacheGameData || key != terrainCacheKey {
+				terrainCacheGameData = gd
+				terrainCacheKey = key
+				terrainCacheID, terrainCacheFound = gd.ResolveTerrainPreviewMaterial(planetName, regionName, subRegionName, city)
+			}
+			return terrainCacheID, terrainCacheFound
+		}
 		a.preview, err = previews.NewAutoPreview(
 			a.otoCtx, a.audioSampleRate,
 			a.gameData.Hashes,
@@ -480,9 +528,12 @@ func (a *guiApp) onPreDraw(state *imgui_wrapper.State) error {
 			getOverride,
 			a.runner,
 			previews.ExtractorPlanetParameters{
-				Name:                 &a.extractorConfig.Planet.Name,
-				UseCity:              &a.extractorConfig.Planet.City,
-				UpdateAssetOverrides: a.gameData.UpdateAssetOverrides,
+				Name:                   &a.extractorConfig.Planet.Name,
+				UseCity:                &a.extractorConfig.Planet.City,
+				Region:                 &a.extractorConfig.Planet.Region,
+				SubRegion:              &a.extractorConfig.Planet.SubRegion,
+				UpdateAssetOverrides:   a.gameData.UpdateAssetOverrides,
+				ResolveTerrainMaterial: resolveTerrainMaterial,
 			},
 			previews.ExtractorArmorParameters{
 				ArmorSets:        a.gameData.ArmorSets,
@@ -559,8 +610,23 @@ func (a *guiApp) onPreDraw(state *imgui_wrapper.State) error {
 			return err
 		}
 	}
-	if a.preview != nil && a.textureGallery == nil {
-		a.textureGallery = a.preview.NewTextureGallery()
+	if a.preview != nil && a.prefabGallery == nil {
+		var err error
+		a.prefabGallery, err = a.preview.NewPrefabGallery()
+		if err != nil {
+			return fmt.Errorf("creating prefab gallery: %w", err)
+		}
+		cacheSource := filepath.Clean(a.gameData.DataDir.Path)
+		if build := a.gameData.GameBuildInfo; build != nil {
+			cacheSource += "\n" + build.Combined + "\n" + build.Commit + "\n" + build.Hash
+		}
+		cacheIdentity := sha256.Sum256([]byte(cacheSource))
+		cacheDir := filepath.Join(xdg.CacheHome, "filediver", "prefab-thumbnails-v1", hex.EncodeToString(cacheIdentity[:]))
+		if err := a.prefabGallery.ConfigurePrefabGrid(cacheDir); err != nil {
+			a.prefabGallery.Delete()
+			a.prefabGallery = nil
+			return err
+		}
 	}
 	if a.currentPreview == nil && a.preview != nil {
 		a.currentPreview = a.preview
@@ -599,6 +665,7 @@ func (a *guiApp) onDraw(state *imgui_wrapper.State) {
 			imgui.InternalDockBuilderDockWindow("State Machines", topRightID)
 			imgui.InternalDockBuilderDockWindow(fnt.I.Tag+" Metadata", topRightID)
 			imgui.InternalDockBuilderDockWindow(fnt.I.ViewList+" Units", topRightID)
+			imgui.InternalDockBuilderDockWindow(armorSetWindowName, topRightID)
 			imgui.InternalDockBuilderDockWindow("Levels", topRightID)
 			imgui.InternalDockBuilderDockWindow("Compare", topRightID)
 			imgui.InternalDockBuilderDockWindow(fnt.I.Image+" Textures", topRightID)
@@ -714,15 +781,21 @@ func (a *guiApp) redetectRunnerProgs() {
 		// Try to use a local FFprobe instance if the extension isn't installed
 		a.runner.Add("ffprobe", ffprobeArgs...)
 	}
-	blenderImporterArgs := []string{filepath.Join(a.scriptsDistExtensionWidget.Dir(), "hd2_accurate_blender_importer", "hd2_accurate_blender_importer")}
+	a.runner.Remove("hd2_accurate_blender_importer")
 	if value := os.Getenv("FILEDIVER_BLENDER_IMPORTER_COMMAND"); value != "" {
 		// Custom blender importer path (intended for dev only)
 		if args, err := shellwords.Parse(value); err == nil && len(args) >= 1 {
 			a.logger.Infof("Using custom blender importer command: %v", args)
-			blenderImporterArgs = args
+			a.runner.AddWithName("hd2_accurate_blender_importer", args[0], args[1:]...)
+		}
+	} else {
+		scriptsDir := a.scriptsDistExtensionWidget.Dir()
+		if err := scriptsdist.ValidateScriptsDistDir(scriptsDir); err != nil {
+			a.logger.Warnf("Blender importer rejected: %v", err)
+		} else {
+			a.runner.AddWithName("hd2_accurate_blender_importer", scriptsdist.ImporterExecutablePath(scriptsDir))
 		}
 	}
-	a.runner.AddWithName("hd2_accurate_blender_importer", blenderImporterArgs[0], blenderImporterArgs[1:]...)
 }
 
 // We use state tracking for allSelectedForExport
@@ -927,7 +1000,7 @@ func (a *guiApp) drawBrowserWindow() {
 				a.scrollToSelectedFile = true
 			}
 			searchInputTextData := imgui.CurrentContext().LastItemData()
-			imgui.SetItemTooltip("Filter by file name (Ctrl+F)")
+			imgui.SetItemTooltip("Filter by file name (Ctrl+F)\nFilters for anything matching all words in your query\n-word to exclude\nIgnores upper-/lowercase and diacritics")
 			imgui.SameLine()
 			var hashBulkImporterOpened bool
 			imgui.SetNextItemShortcut(imgui.KeyChord(imgui.ModCtrl | imgui.KeyI))
@@ -988,6 +1061,10 @@ func (a *guiApp) drawBrowserWindow() {
 			if jumpToFile, ok := widgets.PopGamefileLinkFile(); ok {
 				newActiveFileID = jumpToFile
 				a.scrollToSelectedFile = true
+			}
+			if jumpToArchive, ok := widgets.PopGamefileLinkArchive(); ok {
+				a.selectedArchives[jumpToArchive.Name] = struct{}{}
+				a.gameData.UpdateSearchQuery(a.gameFileSearchQuery, a.selectedGameFileTypes, a.selectedArchives)
 			}
 			if a.browserJumpToFileID != (stingray.FileID{}) {
 				// A saved browser query or type/archive filter can hide the target.
@@ -1255,7 +1332,11 @@ func (a *guiApp) drawArchiveFilterWindow() {
 		func(x stingray.Hash, checked *bool) {
 			var label string
 			if armorSet, ok := a.gameData.ArmorSets[x]; ok {
-				label = x.String() + " (" + armorSet.Name + " - " + armorSet.Type.String() + ")"
+				hashName, ok := a.gameData.Hashes[x]
+				if !ok {
+					hashName = x.String()
+				}
+				label = hashName + " (" + armorSet.Name + " - " + armorSet.Type.String() + ")"
 			} else {
 				label, ok = a.gameData.Hashes[x]
 				if !ok {
@@ -1343,15 +1424,24 @@ func (a *guiApp) drawExportWindow() {
 			label := fmt.Sprintf("%v Begin export (%v)", fnt.I.FileExport, len(a.filesSelectedForExport))
 			if imgui.ButtonV(label, imgui.NewVec2(-math.SmallestNonzeroFloat32, 0)) && a.gameData != nil {
 				a.logger.Reset()
+				exportConfig := a.extractorConfig
+				if a.preview != nil && a.preview.MountedModelsEnabled() {
+					exportConfig.Model.IncludeMountedModels = true
+				}
+				var visibleModels *extractor.VisibleModelSelection
+				if exportConfig.Model.ExportOnlyVisible && a.preview != nil {
+					visibleModels = a.preview.VisibleModelSelection()
+				}
 				a.gameDataExport = a.gameData.GoExport(
 					a.ctx,
 					slices.SortedFunc(maps.Keys(a.filesSelectedForExport), (stingray.FileID).Cmp),
 					a.exportDir,
-					a.extractorConfig,
+					exportConfig,
 					a.runner,
 					slices.SortedFunc(maps.Keys(a.selectedArchives), (stingray.Hash).Cmp),
 					a.logger,
 					a.preferences.AllowVideoMP4Export,
+					visibleModels,
 				)
 			}
 			if a.gameData == nil {
@@ -1361,6 +1451,36 @@ func (a *guiApp) drawExportWindow() {
 			}
 			imgui.EndDisabled()
 			imgui.PopID()
+
+			if setName, setFiles, setArchives, ok := a.previewedArmorSetExportTarget(); ok {
+				imgui.PushIDStr("Export armor set button")
+				label := fmt.Sprintf("%v Export armor set (%v pieces -> 1 .blend)", fnt.I.Checkroom, len(setFiles))
+				if imgui.ButtonV(label, imgui.NewVec2(-math.SmallestNonzeroFloat32, 0)) {
+					a.logger.Reset()
+					exportConfig := a.extractorConfig
+					if a.preview != nil && a.preview.MountedModelsEnabled() {
+						exportConfig.Model.IncludeMountedModels = true
+					}
+					var visibleModels *extractor.VisibleModelSelection
+					if exportConfig.Model.ExportOnlyVisible && a.preview != nil {
+						visibleModels = a.preview.VisibleModelSelection()
+					}
+					a.gameDataExport = a.gameData.GoExportArmorSet(
+						a.ctx,
+						setFiles,
+						a.exportDir,
+						sanitizeArmorSetExportName(setName),
+						exportConfig,
+						a.runner,
+						setArchives,
+						a.logger,
+						a.preferences.AllowVideoMP4Export,
+						visibleModels,
+					)
+				}
+				imgui.SetItemTooltip(fmt.Sprintf("Export all %d pieces of %s into a single .blend file", len(setFiles), setName))
+				imgui.PopID()
+			}
 		} else {
 			if a.gameDataExport.Done {
 				if !a.gameDataExport.Canceled && a.exportNotifyWhenDone {
@@ -1414,8 +1534,17 @@ func (a *guiApp) drawExtractorConfigWindow() {
 				a.levelIDsReady = false
 				a.gameDataLoad.GoLoadGameData(a.ctx, a.extractorConfig.Gamedir)
 			}
-			if a.extractorConfig.Planet.Name != prevExtrCfg.Planet.Name || a.extractorConfig.Planet.City != prevExtrCfg.Planet.City {
-				a.gameData.UpdateAssetOverrides(a.extractorConfig.Planet.Name, a.extractorConfig.Planet.City)
+			planetChanged := a.extractorConfig.Planet.Name != prevExtrCfg.Planet.Name ||
+				a.extractorConfig.Planet.City != prevExtrCfg.Planet.City ||
+				a.extractorConfig.Planet.Region != prevExtrCfg.Planet.Region ||
+				a.extractorConfig.Planet.SubRegion != prevExtrCfg.Planet.SubRegion
+			if planetChanged {
+				if a.gameData != nil && (a.extractorConfig.Planet.Name != prevExtrCfg.Planet.Name || a.extractorConfig.Planet.City != prevExtrCfg.Planet.City) {
+					a.gameData.UpdateAssetOverrides(a.extractorConfig.Planet.Name, a.extractorConfig.Planet.City)
+				}
+				if a.preview != nil {
+					a.preview.RefreshTerrainMaterials()
+				}
 			}
 			if a.extractorConfig != prevExtrCfg {
 				if err := a.extractorConfig.Save(a.extractorConfigPath); err != nil {
@@ -1580,13 +1709,19 @@ func (a *guiApp) drawUnitGalleryWindow() {
 				a.unitGallery.RememberCamera(a.preview.ActiveID(), camera)
 			}
 			a.refreshUnitComparison()
+			a.installComparedGallerySources()
 			galleryIDs := a.unitIDs
 			a.unitGallery.SetVersionChanges(a.unitComparisonAdded, a.comparisonChangedByType[stingray.Sum("unit")], a.unitComparisonRemoved)
+			// Compare treats the selected build as the older baseline. Its removed
+			// unit IDs are still available through the gallery's primary source.
+			a.unitGallery.SetRemovedItemsInPrimary(a.unitComparisonReady && a.unitComparisonGameData == a.gameData)
 			if a.unitGallery.HasAnimationsFilterEnabled() {
 				a.startUnitAnimationScan(galleryIDs)
 			}
 			animatedUnits, animationScanDone, animationScanProgress, animationScanTotal := a.unitAnimationScanSnapshot()
 			a.unitGallery.SetAnimationScanResults(animatedUnits, animationScanDone, animationScanProgress, animationScanTotal)
+			unitToolbarStartX := imgui.CursorPosX()
+			unitToolbarWidth := imgui.ContentRegionAvail().X
 			unitAngleTooltip := "Use the current Preview camera angle and recapture existing unit thumbnails"
 			if imgui.Button("Set preview angle") {
 				camera, ok := a.preview.UnitCamera()
@@ -1609,6 +1744,8 @@ func (a *guiApp) drawUnitGalleryWindow() {
 				}
 			}
 			imgui.SetItemTooltip(unitAngleTooltip)
+			imgui.SameLine()
+			a.unitGallery.DrawCompareFilterAt(a.unitGallery.SortDropdownX(unitToolbarStartX, unitToolbarWidth))
 			statsFor := func(id stingray.FileID) previews.UnitGalleryStats {
 				meta := a.gameData.Metadata[id]
 				return previews.UnitGalleryStats{
@@ -1642,12 +1779,19 @@ func (a *guiApp) drawUnitGalleryWindow() {
 		return
 	}
 	if didSelect {
+		previousPreview := a.preview
 		previousID := a.preview.ActiveID()
 		camera, haveCamera := a.unitGallery.CameraFor(selectedID)
-		// Removed resources belong to the selected (older) build, whose preview
-		// renderer is already active. The comparison path is treated as newer.
-		a.activateCurrentPreview()
-		if previousID != selectedID {
+		if a.unitGallery.UsesComparedBuild(selectedID) {
+			if err := a.ensureOlderBuildPreview(); err != nil {
+				a.showErrorPopup(err)
+			} else {
+				a.preview = a.olderBuildPreview
+			}
+		} else {
+			a.activateCurrentPreview()
+		}
+		if previousID != selectedID || previousPreview != a.preview {
 			a.historyPush(previousID, selectedID)
 			a.preview.LoadFile(a.ctx, selectedID, a.preferences.PreviewVideoVerticalResolution, a.gameData.ColorGrading, a.gameData.EntityVarMapping)
 		}
@@ -1676,17 +1820,27 @@ func (a *guiApp) drawLevelGalleryWindow() {
 	windowVisible := imgui.Begin(windowName)
 	var selectedID stingray.FileID
 	var didSelect bool
+	selectedPrefab := false
+	drawLevels := false
+	drawPrefabs := false
 	if windowVisible {
 		switch {
 		case a.gameData == nil:
 			imgui.TextUnformatted("Loading game data...")
-		case a.levelGallery == nil:
+		case a.levelGallery == nil || a.prefabGallery == nil:
 			imgui.TextUnformatted("Preparing the level renderer...")
 		default:
 			if a.gameData != nil {
-				a.levelGallery.SetAssetGradingKey(a.gameData.ColorGrading.Name.String())
+				terrainPreviewKey := a.gameData.ColorGrading.Name.String() + "|" +
+					strings.ToLower(strings.TrimSpace(a.extractorConfig.Planet.Name)) + "|" +
+					strings.ToLower(strings.TrimSpace(a.extractorConfig.Planet.Region)) + "|" +
+					strings.ToLower(strings.TrimSpace(a.extractorConfig.Planet.SubRegion)) + "|" +
+					fmt.Sprint(a.extractorConfig.Planet.City)
+				a.levelGallery.SetAssetGradingKey(terrainPreviewKey)
 			}
 			a.resetLevelNamesIfNeeded()
+			levelToolbarStartX := imgui.CursorPosX()
+			levelToolbarWidth := imgui.ContentRegionAvail().X
 			if !a.levelIDsReady {
 				a.levelIDs = make([]stingray.FileID, 0)
 				for id := range a.gameData.DataDir.Files {
@@ -1699,6 +1853,17 @@ func (a *guiApp) drawLevelGalleryWindow() {
 				})
 				a.levelIDsReady = true
 			}
+			imgui.Checkbox("Show prefabs", &a.showLevelPrefabs)
+			imgui.SetItemTooltip("Add standalone prefab resources to this Levels view")
+			imgui.SameLine()
+			if imgui.Checkbox("Only prefabs", &a.onlyLevelPrefabs) && a.onlyLevelPrefabs {
+				a.showLevelPrefabs = true
+			}
+			if a.onlyLevelPrefabs {
+				a.showLevelPrefabs = true
+			}
+			imgui.SetItemTooltip("Show only standalone prefab resources, hiding level scenes")
+			imgui.SameLine()
 			angleTooltip := "Use the current Preview camera angle and recapture existing level thumbnails"
 			if imgui.Button("Set preview angle") {
 				camera, ok := a.preview.UnitCamera()
@@ -1715,10 +1880,26 @@ func (a *guiApp) drawLevelGalleryWindow() {
 				}
 			}
 			imgui.SetItemTooltip(angleTooltip)
+			imgui.SameLine()
+			a.levelGallery.DrawCompareFilterAt(a.levelGallery.SortDropdownX(levelToolbarStartX, levelToolbarWidth))
+			if a.showLevelPrefabs && !a.prefabIDsReady {
+				a.prefabIDs = make([]stingray.FileID, 0)
+				for id := range a.gameData.DataDir.Files {
+					if id.Type == stingray.Sum("prefab") {
+						a.prefabIDs = append(a.prefabIDs, id)
+					}
+				}
+				slices.SortFunc(a.prefabIDs, func(left, right stingray.FileID) int {
+					return strings.Compare(a.gameData.LookupHash(left.Name), a.gameData.LookupHash(right.Name))
+				})
+				a.prefabIDsReady = true
+			}
 			if a.preview != nil {
 				a.preview.SetHideLevelGround(a.preferences.HideLevelGround)
 			}
 			a.refreshUnitComparison()
+			a.installComparedGallerySources()
+			a.levelGallery.SetRemovedItemsInPrimary(a.unitComparisonReady && a.unitComparisonGameData == a.gameData)
 			levelType := stingray.Sum("level")
 			addedLevels := a.comparisonAddedByType[levelType]
 			changedLevels := a.comparisonChangedByType[levelType]
@@ -1728,9 +1909,6 @@ func (a *guiApp) drawLevelGalleryWindow() {
 				imgui.SameLine()
 				imgui.TextDisabled(fmt.Sprintf("Recapturing %d cached levels", queued))
 			}
-			imgui.SameLine()
-			imgui.TextDisabled("Uses the current Preview view; cached JPEGs are recaptured in the background.")
-
 			statsFor := func(id stingray.FileID) previews.UnitGalleryStats {
 				meta := a.gameData.Metadata[id]
 				return previews.UnitGalleryStats{
@@ -1740,13 +1918,46 @@ func (a *guiApp) drawLevelGalleryWindow() {
 			}
 			galleryIDs := a.levelIDs
 			a.updateLevelNames(galleryIDs)
-			selectedID, didSelect = a.levelGallery.DrawGrid(
-				galleryIDs,
-				a.preview.ActiveID(),
-				a.levelDisplayName,
-				nil,
-				statsFor,
-			)
+			if imgui.BeginTabBar("##LevelSceneTabs") {
+				if !a.onlyLevelPrefabs {
+					if imgui.BeginTabItem("Levels") {
+						drawLevels = true
+						selectedID, didSelect = a.levelGallery.DrawGrid(galleryIDs, a.preview.ActiveID(), a.levelDisplayName, nil, statsFor)
+						imgui.EndTabItem()
+					}
+				}
+				if a.showLevelPrefabs && imgui.BeginTabItem("Prefabs") {
+					drawPrefabs = true
+					imgui.TextDisabled(fmt.Sprintf("%d standalone prefab resources", len(a.prefabIDs)))
+					angleTooltip := "Use the current Preview camera angle and recapture existing prefab thumbnails"
+					if imgui.Button("Set prefab preview angle") {
+						camera, ok := a.preview.UnitCamera()
+						if !ok {
+							camera = previews.DefaultUnitCamera()
+						}
+						count, err := a.prefabGallery.SetUnitPreviewAngle(camera.Rotation, a.prefabIDs)
+						if err != nil {
+							a.showErrorPopup(err)
+						} else if count > 0 {
+							angleTooltip = fmt.Sprintf("Angle applied; queued %d existing prefab thumbnails for recapture", count)
+						} else {
+							angleTooltip = "Angle saved. Cached thumbnails will use it when they are next rendered."
+						}
+					}
+					imgui.SetItemTooltip(angleTooltip)
+					prefabName := func(id stingray.FileID) string { return a.gameData.LookupHash(id.Name) }
+					selectedID, didSelect = a.prefabGallery.DrawGrid(a.prefabIDs, a.preview.ActiveID(), prefabName, nil, statsFor)
+					selectedPrefab = didSelect
+					imgui.EndTabItem()
+				}
+				imgui.EndTabBar()
+			}
+			if !drawLevels {
+				a.levelGallery.Suspend()
+			}
+			if !drawPrefabs {
+				a.prefabGallery.Suspend()
+			}
 		}
 	}
 	imgui.End()
@@ -1754,19 +1965,39 @@ func (a *guiApp) drawLevelGalleryWindow() {
 	if a.levelGallery != nil && !windowVisible {
 		a.levelGallery.Suspend()
 	}
+	if a.prefabGallery != nil && (!windowVisible || !drawPrefabs) {
+		a.prefabGallery.Suspend()
+	}
 	if !windowVisible || a.levelGallery == nil || a.preview == nil {
 		return
 	}
+	if drawLevels {
+		a.levelGallery.DrawCaptureFrame()
+	}
+	if drawPrefabs && a.prefabGallery != nil {
+		a.prefabGallery.DrawCaptureFrame()
+	}
 	if didSelect {
+		previousPreview := a.preview
 		previousID := a.preview.ActiveID()
-		// The selected build is the old side of the comparison, so removed
-		// levels are available from the current selected-build renderer.
-		a.activateCurrentPreview()
-		if previousID != selectedID {
+		gallery := a.levelGallery
+		if selectedPrefab {
+			gallery = a.prefabGallery
+		}
+		if gallery.UsesComparedBuild(selectedID) {
+			if err := a.ensureOlderBuildPreview(); err != nil {
+				a.showErrorPopup(err)
+			} else {
+				a.preview = a.olderBuildPreview
+			}
+		} else {
+			a.activateCurrentPreview()
+		}
+		if previousID != selectedID || previousPreview != a.preview {
 			a.historyPush(previousID, selectedID)
 			a.preview.LoadFile(a.ctx, selectedID, a.preferences.PreviewVideoVerticalResolution, a.gameData.ColorGrading, a.gameData.EntityVarMapping)
 		}
-		if camera, ok := a.levelGallery.CameraFor(selectedID); ok {
+		if camera, ok := gallery.CameraFor(selectedID); ok {
 			a.preview.SetUnitCamera(camera)
 		} else {
 			camera, ok := a.preview.UnitCamera()
@@ -1779,7 +2010,6 @@ func (a *guiApp) drawLevelGalleryWindow() {
 		a.scrollToSelectedFile = true
 		imgui.SetWindowFocusStr(fnt.I.Preview + " Preview")
 	}
-	a.levelGallery.DrawCaptureFrame()
 }
 
 func (a *guiApp) activateCurrentPreview() {
@@ -1789,14 +2019,17 @@ func (a *guiApp) activateCurrentPreview() {
 }
 
 func (a *guiApp) clearOlderBuildPreview() {
+	a.comparedTextureUsage.reset()
 	if a.preview == a.olderBuildPreview {
 		a.activateCurrentPreview()
 	}
 	if a.unitGallery != nil {
 		a.unitGallery.ClearRemovedSource()
+		a.unitGallery.ClearComparedSource()
 	}
 	if a.levelGallery != nil {
 		a.levelGallery.ClearRemovedSource()
+		a.levelGallery.ClearComparedSource()
 	}
 	if a.armorSet.gallery != nil {
 		a.armorSet.gallery.ClearRemovedSource()
@@ -1810,6 +2043,9 @@ func (a *guiApp) clearOlderBuildPreview() {
 	}
 	a.olderBuildPreview = nil
 	a.olderBuildDataDir = nil
+	a.comparedUnitSource = nil
+	a.comparedLevelSource = nil
+	a.comparedGallerySourcesSet = false
 	a.olderBuildArmorSets = nil
 	a.olderBuildArmorTableValid = false
 }
@@ -1883,6 +2119,29 @@ func (a *guiApp) ensureOlderBuildPreview() error {
 	a.olderBuildArmorSets = oldArmorSets
 	a.olderBuildArmorTableValid = armorErr == nil
 	return nil
+}
+
+func (a *guiApp) installComparedGallerySources() {
+	if a.comparedGallerySourcesSet || !a.unitComparisonReady || a.unitComparisonGameData != a.gameData ||
+		a.unitGallery == nil || a.levelGallery == nil {
+		return
+	}
+	if err := a.ensureOlderBuildPreview(); err != nil {
+		return
+	}
+	unitSource, err := a.olderBuildPreview.NewUnitGallery()
+	if err != nil {
+		return
+	}
+	levelSource, err := a.olderBuildPreview.NewLevelGallery()
+	if err != nil {
+		unitSource.Delete()
+		return
+	}
+	a.comparedUnitSource, a.comparedLevelSource = unitSource, levelSource
+	a.unitGallery.SetComparedSource(unitSource)
+	a.levelGallery.SetComparedSource(levelSource)
+	a.comparedGallerySourcesSet = true
 }
 
 func (a *guiApp) refreshUnitComparison() {
@@ -2188,13 +2447,19 @@ func (a *guiApp) drawTextureGalleryWindow() {
 		return
 	}
 	a.refreshUnitComparison()
-	if !a.textureIDsReady {
+	if a.textureIDsDir != a.gameData.DataDir {
+		a.textureIDsDir = a.gameData.DataDir
+		a.textureIDs = a.textureIDs[:0]
+		a.textureUsage.reset()
+		if a.textureGallery != nil {
+			a.textureGallery.Delete()
+		}
+		a.textureGallery = a.currentPreview.NewTextureGallery()
 		for id := range a.gameData.DataDir.Files {
 			if id.Type == stingray.Sum("texture") {
 				a.textureIDs = append(a.textureIDs, id)
 			}
 		}
-		a.textureIDsReady = true
 	}
 	width := imgui.ContentRegionAvail().X
 	imgui.SetNextItemWidth(max(imutils.S(120), width-imutils.S(800)))
@@ -2238,23 +2503,41 @@ func (a *guiApp) drawTextureGalleryWindow() {
 	if imgui.Button(fnt.I.Sort + " " + direction) {
 		a.textureDescending = !a.textureDescending
 	}
-	if a.textureGallery != nil {
-		maxDim := 512
-		if a.texture256px {
-			maxDim = 256
+	imgui.Checkbox("Hide normal maps", &a.textureHideNormals)
+	imgui.SetItemTooltip("Hide maps identified by their names or material slots, plus unnamed BC5 textures with no known slot.")
+	imgui.SameLine()
+	imgui.Checkbox("Hide model textures", &a.textureHideModelTextures)
+	imgui.SetItemTooltip("Hide textures referenced by units, terrain, or SpeedTree models, including textures with hash names.")
+	imgui.SameLine()
+	imgui.Checkbox("Hide particle textures", &a.textureHideParticles)
+	imgui.SetItemTooltip("Hide particle effect textures, including animated sprite sheets and their masks.")
+
+	fromComparedBuild := a.textureSort == 3
+	textureDir, gallery, usageScan := a.gameData.DataDir, a.textureGallery, &a.textureUsage
+	if fromComparedBuild {
+		if err := a.ensureOlderBuildPreview(); err != nil {
+			imutils.TextError(err)
+			return
 		}
-		if a.textureSort == 3 {
-			if err := a.ensureOlderBuildPreview(); err != nil {
-				imutils.TextError(err)
-			} else if a.olderTextureGallery == nil {
-				a.olderTextureGallery = a.olderBuildPreview.NewTextureGallery()
-			}
-			if a.olderTextureGallery != nil {
-				a.olderTextureGallery.BeginFrame(maxDim, a.texturePixelated)
-			}
-		} else {
-			a.textureGallery.BeginFrame(maxDim, a.texturePixelated)
+		if a.olderTextureGallery == nil {
+			a.olderTextureGallery = a.olderBuildPreview.NewTextureGallery()
 		}
+		textureDir, gallery, usageScan = a.olderBuildDataDir, a.olderTextureGallery, &a.comparedTextureUsage
+	}
+	var usage map[stingray.Hash]textureUsage
+	if a.textureHideNormals || a.textureHideModelTextures || a.textureHideParticles {
+		var loading bool
+		usage, loading = usageScan.get(a.ctx, textureDir, a.gameData)
+		if loading {
+			imgui.TextDisabled("Indexing texture references...")
+		}
+	}
+	maxDim := 512
+	if a.texture256px {
+		maxDim = 256
+	}
+	if gallery != nil {
+		gallery.BeginFrame(maxDim, a.texturePixelated)
 	}
 	ids := make([]stingray.FileID, 0, len(a.textureIDs))
 	query := strings.ToLower(a.textureQuery)
@@ -2266,6 +2549,12 @@ func (a *guiApp) drawTextureGalleryWindow() {
 		versionSet = a.comparisonRemovedByType[textureType]
 	}
 	appendIfMatch := func(id stingray.FileID) {
+		flags := usage[id.Name]
+		if (a.textureHideNormals && flags&textureIsNormal != 0) ||
+			(a.textureHideModelTextures && flags&textureUsedByModel != 0) ||
+			(a.textureHideParticles && flags&textureUsedByParticles != 0) {
+			return
+		}
 		name := a.gameData.LookupHash(id.Name)
 		if query == "" || strings.Contains(strings.ToLower(name), query) || strings.Contains(strings.ToLower(id.Name.String()), query) {
 			ids = append(ids, id)
@@ -2282,18 +2571,14 @@ func (a *guiApp) drawTextureGalleryWindow() {
 	}
 	slices.SortFunc(ids, func(left, right stingray.FileID) int {
 		lm, rm := a.gameData.Metadata[left], a.gameData.Metadata[right]
-		leftDir, rightDir := a.gameData.DataDir, a.gameData.DataDir
-		if a.textureSort == 3 {
-			leftDir, rightDir = a.unitVersionScan.DataDir, a.unitVersionScan.DataDir
-		}
 		var result int
 		switch a.textureSort {
 		case 1:
-			result = cmp.Compare(textureFileSize(leftDir, left), textureFileSize(rightDir, right))
+			result = cmp.Compare(textureFileSize(textureDir, left), textureFileSize(textureDir, right))
 		case 2:
 			result = cmp.Compare(lm.Width*lm.Height, rm.Width*rm.Height)
 			if result == 0 {
-				result = cmp.Compare(textureFileSize(leftDir, left), textureFileSize(rightDir, right))
+				result = cmp.Compare(textureFileSize(textureDir, left), textureFileSize(textureDir, right))
 			}
 		default:
 			result = strings.Compare(a.gameData.LookupHash(left.Name), a.gameData.LookupHash(right.Name))
@@ -2329,10 +2614,6 @@ func (a *guiApp) drawTextureGalleryWindow() {
 					}
 					id := ids[idx]
 					meta := a.gameData.Metadata[id]
-					gallery := a.textureGallery
-					if a.textureSort == 3 {
-						gallery = a.olderTextureGallery
-					}
 					pos := imgui.CursorScreenPos()
 					imageSize := min(cell-imutils.S(12), imutils.S(160*a.textureGridScale))
 					imagePos := pos.Add(imgui.NewVec2((cell-imageSize)*0.5, 0))
@@ -2343,17 +2624,13 @@ func (a *guiApp) drawTextureGalleryWindow() {
 					}
 					imgui.PopID()
 					imgui.SetCursorScreenPos(pos.Add(imgui.NewVec2(0, imageSize+imutils.S(4))))
-					textureDir := a.gameData.DataDir
-					if a.textureSort == 3 {
-						textureDir = a.unitVersionScan.DataDir
-					}
 					label := fmt.Sprintf("%s · %dx%d\n%s · %d KiB", filepath.Base(a.gameData.LookupHash(id.Name)), meta.Width, meta.Height, meta.Format, textureFileSize(textureDir, id)/1024)
-					if a.textureSort == 3 {
+					if fromComparedBuild {
 						label = fmt.Sprintf("%s · compared build\n%d KiB", filepath.Base(a.gameData.LookupHash(id.Name)), textureFileSize(textureDir, id)/1024)
 					}
 					clickedCard := imgui.ButtonV(label, imgui.NewVec2(cell, imutils.S(48)))
 					if clickedImage || clickedCard {
-						if a.textureSort == 3 {
+						if fromComparedBuild {
 							if err := a.ensureOlderBuildPreview(); err == nil {
 								previous := a.preview.ActiveID()
 								a.preview = a.olderBuildPreview
@@ -2444,7 +2721,7 @@ func (a *guiApp) drawWelcomePopup() {
 		imgui.TextUnformatted("Filediver GUI is still work-in-progress.")
 		imgui.TextUnformatted("If you encounter any bugs, please create an issue on the project's GitHub page.")
 		imgui.Separator()
-		imgui.TextLinkOpenURLV("Filediver Issues", "https://github.com/xypwn/filediver/issues")
+		imgui.TextLinkOpenURLV("Filediver Issues", "https://github.com/mrbluehi/evil-ai-filediver/issues")
 		imgui.Separator()
 		if imgui.ButtonV("OK", imutils.SVec2(300, 0)) {
 			close()
@@ -2668,7 +2945,7 @@ func (a *guiApp) drawAboutPopup() {
 		imutils.PushFontScale(1.3)
 		imgui.TextUnformatted("Filediver GUI")
 		imgui.SameLine()
-		imgui.TextLinkOpenURLV("(GitHub)", "https://github.com/xypwn/filediver")
+		imgui.TextLinkOpenURLV("(GitHub)", "https://github.com/mrbluehi/evil-ai-filediver")
 		if a.iconImage != nil {
 			if a.icon == nil {
 				var err error
@@ -2762,8 +3039,8 @@ func detectAndMaybeDeleteLegacyExtensions(downloadsDir string) error {
 func getNewestVersion() (newVersion, downloadURL string, err error) {
 	asset := github.ReleaseAsset{
 		Repository: github.Repository{
-			User: "mrbluehi",
-			Repo: "evil-ai-filediver",
+			User: scriptsdist.AllowedRepoUser,
+			Repo: scriptsdist.AllowedRepoName,
 		},
 	}
 	if runtime.GOOS == "windows" {

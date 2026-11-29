@@ -18,6 +18,7 @@ import (
 	"github.com/xypwn/filediver/cmd/filediver-gui/textutils"
 	datalib "github.com/xypwn/filediver/datalibrary"
 	"github.com/xypwn/filediver/exec"
+	"github.com/xypwn/filediver/extractor"
 	"github.com/xypwn/filediver/extractor/blend_helper"
 	"github.com/xypwn/filediver/extractor/single_glb_helper"
 	"github.com/xypwn/filediver/hashes"
@@ -47,6 +48,10 @@ type GameData struct {
 
 	AssetOverridesDirty bool
 	ColorGrading        stingray.FileID
+
+	terrainProjectorScanOnce sync.Once
+	terrainProjectorFallback stingray.FileID
+	terrainProjectorFound    bool
 }
 
 func NewGameData(a *app.App) *GameData {
@@ -103,6 +108,8 @@ func (gd *GameData) UpdateSearchQuery(query string, allowedTypes map[stingray.Ha
 		}
 	}
 
+	queryMatcher := textutils.NewQuery(query)
+
 	gd.SortedSearchResultFileIDs = gd.SortedSearchResultFileIDs[:0]
 
 	// returns whether to continue
@@ -112,7 +119,7 @@ func (gd *GameData) UpdateSearchQuery(query string, allowedTypes map[stingray.Ha
 				return true
 			}
 		}
-		if !textutils.QueryMatchesAny(query, gd.KnownFileNames[fileID], gd.HashFileNames[fileID]) {
+		if !queryMatcher.MatchesAny(gd.KnownFileNames[fileID], gd.HashFileNames[fileID]) {
 			return true
 		}
 		if gd.FilterExpr != nil {
@@ -190,7 +197,19 @@ func (gd *GameData) UpdateAssetOverrides(planetName string, city bool) {
 	gd.AssetOverridesDirty = true
 }
 
-func (gd *GameData) GoExport(extractCtx context.Context, files []stingray.FileID, outDir string, cfg appconfig.Config, runner *exec.Runner, archiveIDs []stingray.Hash, printer app.Printer, allowMp4Export bool) *GameDataExport {
+func (gd *GameData) GoExport(extractCtx context.Context, files []stingray.FileID, outDir string, cfg appconfig.Config, runner *exec.Runner, archiveIDs []stingray.Hash, printer app.Printer, allowMp4Export bool, visibleModels *extractor.VisibleModelSelection) *GameDataExport {
+	return gd.goExport(extractCtx, files, outDir, cfg, runner, archiveIDs, printer, allowMp4Export, visibleModels, "")
+}
+
+func (gd *GameData) GoExportArmorSet(extractCtx context.Context, unitFiles []stingray.FileID, outDir string, combinedName string, cfg appconfig.Config, runner *exec.Runner, archiveIDs []stingray.Hash, printer app.Printer, allowMp4Export bool, visibleModels *extractor.VisibleModelSelection) *GameDataExport {
+	cfg.Unit.SingleFile = true
+	if runner != nil && runner.Has("hd2_accurate_blender_importer") {
+		cfg.Model.Format = "blend"
+	}
+	return gd.goExport(extractCtx, unitFiles, outDir, cfg, runner, archiveIDs, printer, allowMp4Export, visibleModels, combinedName)
+}
+
+func (gd *GameData) goExport(extractCtx context.Context, files []stingray.FileID, outDir string, cfg appconfig.Config, runner *exec.Runner, archiveIDs []stingray.Hash, printer app.Printer, allowMp4Export bool, visibleModels *extractor.VisibleModelSelection, combinedUnitName string) *GameDataExport {
 	_ = cfg == cfg // make sure we can't create side effects
 
 	ex := &GameDataExport{}
@@ -213,8 +232,15 @@ func (gd *GameData) GoExport(extractCtx context.Context, files []stingray.FileID
 		var documents map[string]*gltf.Document = make(map[string]*gltf.Document)
 		var documentsToClose []func() error
 		if cfg.Unit.SingleFile {
-			for _, key := range []string{"unit", "geometry_group", "material", "level", "prefab", "speedtree"} {
+			keys := []string{"unit", "geometry_group", "material", "level", "prefab", "speedtree"}
+			if combinedUnitName != "" {
+				keys = []string{"unit"}
+			}
+			for _, key := range keys {
 				name := "combined_" + key
+				if key == "unit" && combinedUnitName != "" {
+					name = combinedUnitName
+				}
 				var format string
 				switch key {
 				case "unit", "geometry_group", "level", "prefab", "speedtree":
@@ -270,7 +296,7 @@ func (gd *GameData) GoExport(extractCtx context.Context, files []stingray.FileID
 			if doc, ok := documents[gd.LookupHash(fileID.Type)]; ok {
 				gltfDoc = doc
 			}
-			_, err := gd.ExtractFile(extractCtx, fileID, outDir, cfg, runner, gltfDoc, archiveIDs, printer, statusf)
+			_, err := gd.ExtractFile(extractCtx, fileID, outDir, cfg, runner, gltfDoc, archiveIDs, printer, statusf, visibleModels)
 			if err != nil {
 				if canceled := handleErr(err); canceled {
 					break

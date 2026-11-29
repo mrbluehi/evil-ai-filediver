@@ -64,6 +64,10 @@ func (r *Runner) Has(name string) bool {
 	return ok
 }
 
+func (r *Runner) Remove(name string) {
+	delete(r.progs, name)
+}
+
 func (r *Runner) prepareCommand(ctx context.Context, name string, stdout io.Writer, stdin io.Reader, args ...string) (*exec.Cmd, error) {
 	entry, ok := r.progs[name]
 	if !ok {

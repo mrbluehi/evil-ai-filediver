@@ -446,6 +446,80 @@ func (w *armorSetWindow) setFiles(gd *GameData, g armorKitGroup) (files []stingr
 	return
 }
 
+func sanitizeArmorSetExportName(name string) string {
+	var b strings.Builder
+	lastUnderscore := false
+	for _, r := range strings.TrimSpace(name) {
+		switch r {
+		case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
+			if !lastUnderscore {
+				b.WriteByte('_')
+				lastUnderscore = true
+			}
+		default:
+			if r <= 31 {
+				continue
+			}
+			b.WriteRune(r)
+			lastUnderscore = false
+		}
+	}
+	res := strings.Trim(b.String(), " .")
+	if res == "" {
+		return "armor_set"
+	}
+	return res
+}
+
+func (a *guiApp) previewedArmorSetExportTarget() (name string, files []stingray.FileID, archiveIDs []stingray.Hash, ok bool) {
+	if a.gameData == nil || a.preview == nil || a.preview.ActiveID().Type != previews.ArmorSetTypeHash {
+		return "", nil, nil, false
+	}
+	w := &a.armorSet
+	if !w.built || w.gameData != a.gameData {
+		w.build(a.gameData)
+	}
+	kit, exists := a.gameData.ArmorSets[a.preview.ActiveID().Name]
+	if !exists {
+		return "", nil, nil, false
+	}
+	group := w.group(a.gameData, kit)
+	seenUnits := make(map[stingray.FileID]struct{})
+	for _, p := range w.pieces(group) {
+		unitHash := p.unit
+		if unitHash.Value == 0 && a.gameData.ArmorSets[p.kit].Type == datalib.KitCape {
+			unitHash = stingray.Sum("content/fac_helldivers/capes/medium_cape")
+		}
+		if unitHash.Value == 0 {
+			continue
+		}
+		id := stingray.NewFileID(unitHash, unitTypeHash)
+		if _, exists := a.gameData.DataDir.Files[id]; !exists {
+			continue
+		}
+		if _, seen := seenUnits[id]; !seen {
+			seenUnits[id] = struct{}{}
+			files = append(files, id)
+		}
+	}
+	if len(files) == 0 {
+		return "", nil, nil, false
+	}
+	slices.SortFunc(files, (stingray.FileID).Cmp)
+	seenArchives := make(map[stingray.Hash]struct{}, len(group.kits))
+	for _, k := range group.kits {
+		if k.Archive.Value == 0 {
+			continue
+		}
+		if _, seen := seenArchives[k.Archive]; !seen {
+			seenArchives[k.Archive] = struct{}{}
+			archiveIDs = append(archiveIDs, k.Archive)
+		}
+	}
+	slices.SortFunc(archiveIDs, (stingray.Hash).Cmp)
+	return armorGridDisplayName(kit, group.name), files, archiveIDs, true
+}
+
 func (a *guiApp) drawArmorSetWindow() {
 	if !a.isArmorSetOpen {
 		if a.armorSet.gallery != nil {

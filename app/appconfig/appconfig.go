@@ -86,6 +86,8 @@ type Config struct {
 	Model struct {
 		Format                    string `cfg:"options=blend,glb,gltf,raw help='model export format'"`
 		IncludeLODS               bool   `cfg:"help='include meshes of all levels-of-detail'"`
+		IncludeMountedModels      bool   `cfg:"help='include models mounted on named skeleton bones when exporting a unit'"`
+		ExportOnlyVisible         bool   `cfg:"help='only export unit meshes and mounted models currently visible in the unit preview'"`
 		IncludeGibs               bool   `cfg:"help='include meshes with gib materials'"`
 		EnableAnimations          bool   `cfg:"help='export model animations, can take much longer'"`
 		EnableAnimationController bool   `cfg:"tags=advanced depends=Model.EnableAnimations help='export model animation controller, can take even longer and will add many constraints to the output blend file'"`
