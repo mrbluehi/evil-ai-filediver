@@ -16,6 +16,9 @@ jobs:
   release-windows:
     name: Release Windows Binaries
     runs-on: windows-latest
+    env:
+      # cimgui-go links its two static libraries with these flags, which newer Go releases reject by default.
+      CGO_LDFLAGS_ALLOW: '-l:(cimgui|libglfw3)\.a'
     steps:
     - name: Checkout
       uses: actions/checkout@v4
