@@ -48,10 +48,6 @@ type GameData struct {
 
 	AssetOverridesDirty bool
 	ColorGrading        stingray.FileID
-
-	terrainProjectorScanOnce sync.Once
-	terrainProjectorFallback stingray.FileID
-	terrainProjectorFound    bool
 }
 
 func NewGameData(a *app.App) *GameData {

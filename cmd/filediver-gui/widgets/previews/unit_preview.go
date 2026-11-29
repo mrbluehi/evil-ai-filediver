@@ -175,9 +175,8 @@ type UnitPreviewState struct {
 	hideLevelGround bool
 	isHelldivers1   bool
 
-	getResource            GetResourceFunc
-	resolveHD1Material     ResolveHD1MaterialFunc
-	resolveTerrainMaterial func() (stingray.FileID, bool)
+	getResource        GetResourceFunc
+	resolveHD1Material ResolveHD1MaterialFunc
 
 	nodes    map[stingray.Hash]unitPreviewNode
 	root     unitPreviewNode
@@ -759,52 +758,9 @@ func (pv *UnitPreviewState) UpdateAssetOverrides(entityInfo *entity.Entity) {
 	if entityChanged {
 		pv.refreshRockAssetGrading()
 	}
-	pv.RefreshTerrainMaterialBindings()
 
 	if err := pv.finalizeObjectMaterials(); err != nil {
 		fmt.Printf("finalizing override materials: %v\n", err)
-	}
-}
-
-// RefreshTerrainMaterialBindings replaces the generated terrain placeholder
-// material with the selected planet's real terrain projector material. If the
-// build has no usable projector, the existing procedural fallback remains.
-func (pv *UnitPreviewState) RefreshTerrainMaterialBindings() {
-	if pv == nil || pv.ml == nil || pv.resolveTerrainMaterial == nil {
-		return
-	}
-	for unitID, meshes := range pv.objects {
-		if unitID.Type != UNIT {
-			continue
-		}
-		object, ok := meshes["terrain"]
-		if !ok {
-			continue
-		}
-		for index, current := range object.materials {
-			desiredID := stingray.NewFileID(unitID.Name, MATERIAL)
-			var parsed *material.Material
-			if projectorID, found := pv.resolveTerrainMaterial(); found {
-				if projector, err := loadMaterialInfo(pv.getResource, projectorID); err == nil && projector != nil {
-					desiredID = projectorID
-					parsed = projector
-				}
-			}
-			desiredOverride := desiredID
-			if pv.getOverride != nil {
-				desiredOverride = pv.getOverride(desiredID)
-			}
-			if current.ID() == desiredID && current.GetOverride() == desiredOverride {
-				continue
-			}
-			name := current.Name()
-			shown := current.Shown()
-			pv.ml.DeleteMaterial(current)
-			updated := pv.ml.LoadMaterial(desiredID, name, shown, parsed, nil, unitID)
-			updated.SetOverride(desiredOverride)
-			object.materials[index] = updated
-		}
-		pv.objects[unitID]["terrain"] = object
 	}
 }
 
@@ -2272,27 +2228,14 @@ func (pv *UnitPreviewState) loadUnit(fileID stingray.FileID, mainData, gpuData [
 				// TerrainInfo meshes use a synthetic material slot whose thin hash is
 				// Sum("terrain"). "terrain" is not present in every build's thin-hash
 				// dictionary, so identify it by hash instead of its display string.
-				terrainPlaceholder := matID == stingray.Sum("terrain").Thin() && matFileName == fileID.Name
-				if terrainPlaceholder {
+				if matID == stingray.Sum("terrain").Thin() && matFileName == fileID.Name {
 					name = "terrain"
 				}
 				materialID := stingray.NewFileID(matFileName, MATERIAL)
 
 				var mat *material.Material
 				var err error
-				terrainMaterialResolved := false
-				if terrainPlaceholder && pv.resolveTerrainMaterial != nil {
-					if projectorID, found := pv.resolveTerrainMaterial(); found {
-						if projector, projectorErr := loadMaterialInfo(pv.getResource, projectorID); projectorErr == nil && projector != nil {
-							materialID = projectorID
-							mat = projector
-							terrainMaterialResolved = true
-						} else if projectorErr != nil {
-							fmt.Printf("[warning] loading selected terrain projector %v: %v\n", pv.lookupHash(projectorID.Name), projectorErr)
-						}
-					}
-				}
-				if !terrainMaterialResolved && pv.isHelldivers1 {
+				if pv.isHelldivers1 {
 					if pv.resolveHD1Material != nil {
 						resolvedID, materialData, exists, resolveErr := pv.resolveHD1Material(fileID, matID)
 						if resolveErr != nil {
@@ -2309,7 +2252,7 @@ func (pv *UnitPreviewState) loadUnit(fileID stingray.FileID, mainData, gpuData [
 							})
 						}
 					}
-				} else if !terrainMaterialResolved {
+				} else {
 					mat, err = loadMaterialInfo(pv.getResource, materialID)
 				}
 				if err != nil {

@@ -74,19 +74,18 @@ type AutoPreview struct {
 	animationResources  []stingray.FileID
 	pendingAnimation    *linkedAnimationPreviewRequest
 
-	hashes                 map[stingray.Hash]string
-	thinhashes             map[stingray.ThinHash]string
-	isHelldivers1          bool
-	getResourceGenerator   GetResourceGeneratorFunc
-	getOverride            func(stingray.FileID) stingray.FileID
-	resolveTerrainMaterial func() (stingray.FileID, bool)
-	resolveHD1Material     ResolveHD1MaterialFunc
-	armorParams            ExtractorArmorParameters
-	lookupHash             func(stingray.Hash) string
-	lookupThinHash         func(stingray.ThinHash) string
-	loadMs                 uint32
-	drawTime               float64
-	debug                  bool
+	hashes               map[stingray.Hash]string
+	thinhashes           map[stingray.ThinHash]string
+	isHelldivers1        bool
+	getResourceGenerator GetResourceGeneratorFunc
+	getOverride          func(stingray.FileID) stingray.FileID
+	resolveHD1Material   ResolveHD1MaterialFunc
+	armorParams          ExtractorArmorParameters
+	lookupHash           func(stingray.Hash) string
+	lookupThinHash       func(stingray.ThinHash) string
+	loadMs               uint32
+	drawTime             float64
+	debug                bool
 
 	err error
 }
@@ -117,12 +116,9 @@ func (pv *AutoPreview) SetAnimationResources(ids []stingray.FileID) {
 }
 
 type ExtractorPlanetParameters struct {
-	Name                   *string
-	UseCity                *bool
-	Region                 *string
-	SubRegion              *string
-	UpdateAssetOverrides   func(string, bool)
-	ResolveTerrainMaterial func() (stingray.FileID, bool)
+	Name                 *string
+	UseCity              *bool
+	UpdateAssetOverrides func(string, bool)
 }
 
 type ExtractorArmorParameters struct {
@@ -133,14 +129,13 @@ type ExtractorArmorParameters struct {
 func NewAutoPreview(otoCtx *oto.Context, audioSampleRate int, hashes map[stingray.Hash]string, thinhashes map[stingray.ThinHash]string, isHelldivers1 bool, getResourceGenerator GetResourceGeneratorFunc, getOverride func(stingray.FileID) stingray.FileID, runner *exec.Runner, planetParams ExtractorPlanetParameters, armorParams ExtractorArmorParameters, resolveHD1Material ResolveHD1MaterialFunc) (*AutoPreview, error) {
 	var err error
 	pv := &AutoPreview{
-		hashes:                 hashes,
-		thinhashes:             thinhashes,
-		isHelldivers1:          isHelldivers1,
-		getResourceGenerator:   getResourceGenerator,
-		getOverride:            getOverride,
-		resolveTerrainMaterial: planetParams.ResolveTerrainMaterial,
-		resolveHD1Material:     resolveHD1Material,
-		armorParams:            armorParams,
+		hashes:               hashes,
+		thinhashes:           thinhashes,
+		isHelldivers1:        isHelldivers1,
+		getResourceGenerator: getResourceGenerator,
+		getOverride:          getOverride,
+		resolveHD1Material:   resolveHD1Material,
+		armorParams:          armorParams,
 	}
 	pv.lookupHash = func(h stingray.Hash) string {
 		if val, contains := hashes[h]; contains {
@@ -164,7 +159,6 @@ func NewAutoPreview(otoCtx *oto.Context, audioSampleRate int, hashes map[stingra
 		return nil, err
 	}
 	pv.previews.unit.resolveHD1Material = resolveHD1Material
-	pv.previews.unit.resolveTerrainMaterial = planetParams.ResolveTerrainMaterial
 	pv.previews.audio = NewWwisePreview(otoCtx, audioSampleRate)
 	pv.previews.video = NewBinkPreview(runner)
 	pv.previews.texture = NewImagePreview()
@@ -262,7 +256,6 @@ func (pv *AutoPreview) newSceneGallery() (*UnitGallery, error) {
 		return nil, err
 	}
 	renderer.resolveHD1Material = pv.resolveHD1Material
-	renderer.resolveTerrainMaterial = pv.resolveTerrainMaterial
 	return NewUnitGallery(renderer, pv.getResourceGenerator(true), pv.thinhashes), nil
 }
 
@@ -689,35 +682,14 @@ func (pv *AutoPreview) UpdateAssetOverrides(entityInfo *entity.Entity) {
 	pv.entityInfo = entityInfo
 	if pv.levelGallery != nil {
 		pv.levelGallery.SetEntityInfo(entityInfo)
-		pv.levelGallery.RefreshTerrainMaterials()
 	}
 	if pv.prefabGallery != nil {
-		pv.prefabGallery.RefreshTerrainMaterials()
+		pv.prefabGallery.SetEntityInfo(entityInfo)
 	}
 	if pv.activeType != AutoPreviewUnit {
 		return
 	}
 	pv.previews.unit.UpdateAssetOverrides(entityInfo)
-}
-
-// RefreshTerrainMaterials rebinds any loaded ground meshes after the selected
-// planet, region, or subregion changes, even when entity overrides are stable.
-func (pv *AutoPreview) RefreshTerrainMaterials() {
-	if pv == nil {
-		return
-	}
-	if pv.previews.unit != nil {
-		pv.previews.unit.RefreshTerrainMaterialBindings()
-	}
-	if pv.animationUnit != nil {
-		pv.animationUnit.RefreshTerrainMaterialBindings()
-	}
-	if pv.levelGallery != nil {
-		pv.levelGallery.RefreshTerrainMaterials()
-	}
-	if pv.prefabGallery != nil {
-		pv.prefabGallery.RefreshTerrainMaterials()
-	}
 }
 
 func (pv *AutoPreview) MaterialSettingsEmpty() bool {
@@ -820,7 +792,6 @@ func (pv *AutoPreview) DrawAnimation(name string) bool {
 			return true
 		}
 		renderer.resolveHD1Material = pv.resolveHD1Material
-		renderer.resolveTerrainMaterial = pv.resolveTerrainMaterial
 		renderer.SetAnimationEnabled(true)
 		renderer.SetAnimationResources(pv.animationResources)
 		renderer.SetEntityInfo(pv.entityInfo)

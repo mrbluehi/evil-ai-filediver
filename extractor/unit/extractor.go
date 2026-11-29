@@ -947,23 +947,7 @@ func addTerrainProjectors(ctx *extractor.Context, doc *gltf.Document, imgOpts *e
 	return noiseMap, result, nil
 }
 
-func planetTerrainMaterialID(ctx *extractor.Context, fallback stingray.FileID) stingray.FileID {
-	planet := ctx.GetPlanet()
-	environment, ok := ctx.EnvironmentMap()[planet.PlanetType]
-	if !ok || environment.TerrainMaterialPath.Value == 0 {
-		return ctx.OverrideAsset(fallback)
-	}
-
-	planetMaterial := ctx.OverrideAsset(stingray.NewFileID(environment.TerrainMaterialPath, stingray.Sum("material")))
-	if ctx.Exists(planetMaterial, stingray.DataMain) {
-		return planetMaterial
-	}
-	ctx.Warnf("Planet terrain material %v is unavailable; using the ground patch's material %v", ctx.LookupHash(planetMaterial.Name), ctx.LookupHash(fallback.Name))
-	return ctx.OverrideAsset(fallback)
-}
-
 func AddTerrainMaterial(ctx *extractor.Context, doc *gltf.Document, imgOpts *extr_material.ImageOptions, terrainMaterialID stingray.FileID) *uint32 {
-	terrainMaterialID = planetTerrainMaterialID(ctx, terrainMaterialID)
 	zone, err := getZoneFromRegion(ctx)
 	if err != nil {
 		var err2 error
@@ -1051,7 +1035,7 @@ func AddTerrainMaterial(ctx *extractor.Context, doc *gltf.Document, imgOpts *ext
 func AddTerrain(ctx *extractor.Context, doc *gltf.Document, unitInfo *unit.Info, meshNodes *[]uint32) []uint32 {
 	terrainNodes := make([]uint32, 0)
 	var matIdx *uint32
-	terrainMaterialID := planetTerrainMaterialID(ctx, stingray.NewFileID(ctx.FileID().Name, stingray.Sum("material")))
+	terrainMaterialID := stingray.NewFileID(ctx.FileID().Name, stingray.Sum("material"))
 	if ctx.Exists(terrainMaterialID, stingray.DataMain) {
 		opts, err := extr_material.GetImageOpts(ctx)
 		if err != nil {

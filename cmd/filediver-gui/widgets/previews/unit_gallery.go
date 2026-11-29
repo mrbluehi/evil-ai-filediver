@@ -288,29 +288,6 @@ func (g *UnitGallery) SetEntityInfo(entityInfo *entity.Entity) {
 	}
 }
 
-// RefreshTerrainMaterials updates the scene renderer and invalidates cached
-// captures because terrain albedos depend on the selected planet and zone.
-func (g *UnitGallery) RefreshTerrainMaterials() {
-	if g == nil || g.renderer == nil {
-		return
-	}
-	g.renderer.RefreshTerrainMaterialBindings()
-	if g.capturing != (stingray.FileID{}) {
-		g.finishCapture()
-	}
-	for _, thumbnail := range g.thumbnails {
-		gl.DeleteTextures(1, &thumbnail.textureID)
-	}
-	clear(g.thumbnails)
-	clear(g.failed)
-	clear(g.diskChecked)
-	g.queue = nil
-	clear(g.queued)
-	clear(g.forceCapture)
-	g.filterKey = "\x00"
-	g.filterLen = -1
-}
-
 // SetAssetGradingKey separates cached level captures by the active planet
 // palette. Old thumbnails captured without that context are not reused.
 func (g *UnitGallery) SetAssetGradingKey(key string) {

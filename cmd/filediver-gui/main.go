@@ -480,30 +480,6 @@ func (a *guiApp) onPreDraw(state *imgui_wrapper.State) error {
 			return fileId
 		}
 		var err error
-		var terrainCacheGameData *GameData
-		var terrainCacheKey string
-		var terrainCacheID stingray.FileID
-		var terrainCacheFound bool
-		resolveTerrainMaterial := func() (stingray.FileID, bool) {
-			gd := a.gameData
-			if gd == nil {
-				return stingray.FileID{}, false
-			}
-			planetName := a.extractorConfig.Planet.Name
-			regionName := a.extractorConfig.Planet.Region
-			subRegionName := a.extractorConfig.Planet.SubRegion
-			city := a.extractorConfig.Planet.City
-			key := strings.ToLower(strings.TrimSpace(planetName + "\x00" + regionName + "\x00" + subRegionName))
-			if city {
-				key += "\x00city"
-			}
-			if gd != terrainCacheGameData || key != terrainCacheKey {
-				terrainCacheGameData = gd
-				terrainCacheKey = key
-				terrainCacheID, terrainCacheFound = gd.ResolveTerrainPreviewMaterial(planetName, regionName, subRegionName, city)
-			}
-			return terrainCacheID, terrainCacheFound
-		}
 		a.preview, err = previews.NewAutoPreview(
 			a.otoCtx, a.audioSampleRate,
 			a.gameData.Hashes,
@@ -528,12 +504,9 @@ func (a *guiApp) onPreDraw(state *imgui_wrapper.State) error {
 			getOverride,
 			a.runner,
 			previews.ExtractorPlanetParameters{
-				Name:                   &a.extractorConfig.Planet.Name,
-				UseCity:                &a.extractorConfig.Planet.City,
-				Region:                 &a.extractorConfig.Planet.Region,
-				SubRegion:              &a.extractorConfig.Planet.SubRegion,
-				UpdateAssetOverrides:   a.gameData.UpdateAssetOverrides,
-				ResolveTerrainMaterial: resolveTerrainMaterial,
+				Name:                 &a.extractorConfig.Planet.Name,
+				UseCity:              &a.extractorConfig.Planet.City,
+				UpdateAssetOverrides: a.gameData.UpdateAssetOverrides,
 			},
 			previews.ExtractorArmorParameters{
 				ArmorSets:        a.gameData.ArmorSets,
@@ -1534,17 +1507,8 @@ func (a *guiApp) drawExtractorConfigWindow() {
 				a.levelIDsReady = false
 				a.gameDataLoad.GoLoadGameData(a.ctx, a.extractorConfig.Gamedir)
 			}
-			planetChanged := a.extractorConfig.Planet.Name != prevExtrCfg.Planet.Name ||
-				a.extractorConfig.Planet.City != prevExtrCfg.Planet.City ||
-				a.extractorConfig.Planet.Region != prevExtrCfg.Planet.Region ||
-				a.extractorConfig.Planet.SubRegion != prevExtrCfg.Planet.SubRegion
-			if planetChanged {
-				if a.gameData != nil && (a.extractorConfig.Planet.Name != prevExtrCfg.Planet.Name || a.extractorConfig.Planet.City != prevExtrCfg.Planet.City) {
-					a.gameData.UpdateAssetOverrides(a.extractorConfig.Planet.Name, a.extractorConfig.Planet.City)
-				}
-				if a.preview != nil {
-					a.preview.RefreshTerrainMaterials()
-				}
+			if a.extractorConfig.Planet.Name != prevExtrCfg.Planet.Name || a.extractorConfig.Planet.City != prevExtrCfg.Planet.City {
+				a.gameData.UpdateAssetOverrides(a.extractorConfig.Planet.Name, a.extractorConfig.Planet.City)
 			}
 			if a.extractorConfig != prevExtrCfg {
 				if err := a.extractorConfig.Save(a.extractorConfigPath); err != nil {
@@ -1831,12 +1795,7 @@ func (a *guiApp) drawLevelGalleryWindow() {
 			imgui.TextUnformatted("Preparing the level renderer...")
 		default:
 			if a.gameData != nil {
-				terrainPreviewKey := a.gameData.ColorGrading.Name.String() + "|" +
-					strings.ToLower(strings.TrimSpace(a.extractorConfig.Planet.Name)) + "|" +
-					strings.ToLower(strings.TrimSpace(a.extractorConfig.Planet.Region)) + "|" +
-					strings.ToLower(strings.TrimSpace(a.extractorConfig.Planet.SubRegion)) + "|" +
-					fmt.Sprint(a.extractorConfig.Planet.City)
-				a.levelGallery.SetAssetGradingKey(terrainPreviewKey)
+				a.levelGallery.SetAssetGradingKey(a.gameData.ColorGrading.Name.String())
 			}
 			a.resetLevelNamesIfNeeded()
 			levelToolbarStartX := imgui.CursorPosX()
